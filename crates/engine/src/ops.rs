@@ -149,6 +149,38 @@ pub async fn check_config(
     Ok(warnings)
 }
 
+/// Validate the effective service profile on Android without a host-provided VPN descriptor.
+pub async fn check_android_service(path: String) -> Result<Vec<WarningView>, Failure> {
+    on_parse_stack(move || {
+        let scope = CallerScope::Standalone;
+        let bytes = read_yaml(&scope, &path)?;
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            return Err(Failure::core("the profile is empty"));
+        }
+        let raw = parse_raw(&bytes)?;
+        let context = LoadContext {
+            platform: Platform::Android,
+            ..Default::default()
+        };
+        let (profile, _) = apply::load(raw, &context)?;
+        if profile.tun.enable {
+            return Err(Failure::core(
+                "Android standalone mode has no VPN descriptor; disable TUN and use Redirect",
+            ));
+        }
+        let warnings = crate::views::warning_views(&profile);
+        if let Some(warning) = warnings.iter().find(|w| w.code() == "privileged_port") {
+            return Err(Failure::core(format!(
+                "{}: {}",
+                warning.path(),
+                warning.message()
+            )));
+        }
+        Ok(warnings)
+    })
+    .await?
+}
+
 pub struct CheckedDocument {
     pub warnings: Vec<WarningView>,
     pub document: String,

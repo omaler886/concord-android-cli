@@ -13,12 +13,16 @@ export CXX_aarch64_linux_android="${CC_aarch64_linux_android}++"
 export AR_aarch64_linux_android="$tc/bin/llvm-ar"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-lc++abi -C link-arg=-Wl,-z,max-page-size=16384"
-export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--sysroot=$tc/sysroot --target=$target$api"
+resource=$("$CC_aarch64_linux_android" -print-resource-dir)
+export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--sysroot=$tc/sysroot --target=$target$api -isystem $resource/include"
 export BORING_BSSL_RUST_CPPLIB=c++_static
 export CFLAGS_aarch64_linux_android=-DNDEBUG CXXFLAGS_aarch64_linux_android=-DNDEBUG
 export CMAKE_TOOLCHAIN_FILE_aarch64_linux_android="$PWD/android-cli/toolchain.cmake"
 CONCORD_VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
 export CONCORD_VERSION
+variant=CLI
+if [[ -f android-cli/SMART-NOTICES.txt ]]; then variant=Smart; fi
+export ANDROID_CLI_LABEL="$variant-$(git rev-parse --short=12 HEAD)"
 test -x "$CC_aarch64_linux_android"
 test -s assets/ca-certificates.crt || { echo "Install the pinned CA bundle first" >&2; exit 1; }
 echo "a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505  assets/ca-certificates.crt" | sha256sum -c -

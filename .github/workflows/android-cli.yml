@@ -45,6 +45,7 @@ jobs:
       - name: Build and validate Android executable
         id: verify
         run: |
+          CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked -p concord-desktop --test managed
           bash android-cli/build.sh
           cd dist-android-cli
           sha256sum -c SHA256SUMS
@@ -59,6 +60,7 @@ jobs:
           overwrite: true
 
   publish:
+    if: github.event.repository.id == 1513306894
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -105,15 +107,34 @@ jobs:
           title="Concord Android ARM64 · $LABEL"
           url="$GITHUB_SERVER_URL/$GH_REPO"
           notes="Android 7.0+ · ARM64 · 独立命令行内核（非 APK）。下载 ZIP 获取程序、示例、许可和使用说明。单文件下载后需要赋予执行权限。"
+          notes+=$'\n\n'"BoxProxy：仅用空闲的 meow 槽位，选 Redirect，关闭 TUN；不要覆盖 mihomo。包内文件：concord。"
+          if [[ $LATEST == true ]]; then
+            notes+=$'\n\n'"普通版选 concord-android-arm64.zip；Smart 选 concord-smart-android-arm64.zip（独立构建，见 [Smart 渠道]($url/releases/tag/smart-latest) 与对应 .sha256）。"
+          fi
           notes+=$'\n\n'"[Source $GITHUB_SHA]($url/tree/$GITHUB_SHA) · [Build]($url/actions/runs/$GITHUB_RUN_ID)"
           assets=("$FILE.zip" "$FILE" SHA256SUMS)
           flags=(--title "$title" --notes "$notes" --latest="$LATEST" --prerelease="$PRE")
           if gh release view "$TAG" --json body --jq .body > ../previous; then
-            if grep -Fq "[Source $GITHUB_SHA]" ../previous; then echo 'Already published'; exit 0; fi
-            gh api --method PATCH "repos/$GH_REPO/git/refs/tags/$TAG" -f sha="$GITHUB_SHA" -F force=false --silent
-            gh release upload "$TAG" "${assets[@]}" --clobber
-            gh release edit "$TAG" "${flags[@]}"
+            if grep -Fq "[Source $GITHUB_SHA]" ../previous; then
+              if [[ $GITHUB_REF_NAME != smart ]]; then echo 'Already published'; exit 0; fi
+              gh release download "$TAG" -p "$FILE.zip" --clobber
+            else
+              gh api --method PATCH "repos/$GH_REPO/git/refs/tags/$TAG" -f sha="$GITHUB_SHA" -F force=false --silent
+              gh release upload "$TAG" "${assets[@]}" --clobber
+              gh release edit "$TAG" "${flags[@]}"
+            fi
           else
             gh release create "$TAG" --target "$GITHUB_SHA" "${flags[@]}" "${assets[@]}"
+          fi
+          if [[ $GITHUB_REF_NAME == smart ]]; then
+            # Keep both choices available through the single latest-stable endpoint.
+            test "$(gh api "$ref" --jq .object.sha)" = "$GITHUB_SHA"
+            test "$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)" = android-latest
+            original=$(gh api "repos/$GH_REPO/releases/tags/smart-latest" --jq '.assets[] | select(.name == "concord-smart-android-arm64.zip") | .digest')
+            test "$original" = "sha256:$(sha256sum "$FILE.zip" | cut -d' ' -f1)"
+            sha256sum "$FILE.zip" > "$FILE.zip.sha256"
+            gh release upload android-latest "$FILE.zip" "$FILE.zip.sha256" --clobber
+            remote=$(gh api "repos/$GH_REPO/releases/tags/android-latest" --jq '.assets[] | select(.name == "concord-smart-android-arm64.zip") | .digest')
+            test "$remote" = "sha256:$(sha256sum "$FILE.zip" | cut -d' ' -f1)"
           fi
           echo "[$title]($url/releases/tag/$TAG)" >> "$GITHUB_STEP_SUMMARY"

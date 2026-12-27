@@ -13,8 +13,7 @@ export CXX_aarch64_linux_android="${CC_aarch64_linux_android}++"
 export AR_aarch64_linux_android="$tc/bin/llvm-ar"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-lc++abi -C link-arg=-Wl,-z,max-page-size=16384"
-resource=$("$CC_aarch64_linux_android" -print-resource-dir)
-export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--sysroot=$tc/sysroot --target=$target$api -isystem $resource/include"
+export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--sysroot=$tc/sysroot --target=$target$api"
 export BORING_BSSL_RUST_CPPLIB=c++_static
 export CFLAGS_aarch64_linux_android=-DNDEBUG CXXFLAGS_aarch64_linux_android=-DNDEBUG
 export CMAKE_TOOLCHAIN_FILE_aarch64_linux_android="$PWD/android-cli/toolchain.cmake"

@@ -39,6 +39,7 @@ pub enum Command {
 pub struct Options {
     pub config: Option<PathBuf>,
     pub home: PathBuf,
+    pub managed: bool,
     pub memory_watchdog: Option<bool>,
     pub memory_limit: Option<u64>,
     pub memory_safety_margin: Option<u64>,
@@ -92,6 +93,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
     Ok(Command::Run(Options {
         config,
         home,
+        managed: false,
         memory_watchdog,
         memory_limit,
         memory_safety_margin,
@@ -189,11 +191,17 @@ async fn load(control: &Control, options: &Options, home: &Path) -> Result<(), S
         Some(config) => absolute(config).map_err(|err| err.to_string())?,
         None => home.join(CONFIG_FILE),
     };
+    if options.managed {
+        concord_engine::ops::check_android_service(source.to_string_lossy().into_owned())
+            .await
+            .map_err(|error| error.to_string())?;
+    }
     let applied = match control
         .reload_profile_as(concord_api::Origin::Host, concord_api::Reload::Started)
         .await
     {
         Ok(applied) => applied,
+        Err(err) if options.managed => return Err(format!("{}: {err}", source.display())),
         // A profile that loads but cannot be built falls back while no config is in force: the
         // core runs the built-in default, which a controller can replace.
         Err(err)
@@ -321,6 +329,7 @@ mod tests {
         let expected = Command::Run(Options {
             config: Some(PathBuf::from("a.yaml")),
             home: PathBuf::from("home"),
+            managed: false,
             memory_watchdog: None,
             memory_limit: None,
             memory_safety_margin: None,
@@ -330,6 +339,7 @@ mod tests {
         let expected = Command::Run(Options {
             config: Some(PathBuf::from("a.yaml")),
             home: PathBuf::from("home"),
+            managed: false,
             memory_watchdog: Some(true),
             memory_limit: Some(104_857_600),
             memory_safety_margin: Some(5_242_880),
@@ -397,6 +407,7 @@ mod tests {
         let options = Options {
             config: Some(config.clone()),
             home: dir.path().to_path_buf(),
+            managed: false,
             memory_watchdog: None,
             memory_limit: None,
             memory_safety_margin: None,
@@ -453,6 +464,7 @@ mod tests {
         Options {
             config: config.map(|name| home.join(name)),
             home: home.to_path_buf(),
+            managed: false,
             memory_watchdog: None,
             memory_limit: None,
             memory_safety_margin: None,
@@ -496,6 +508,7 @@ mod tests {
         let options = Options {
             config: Some(config.clone()),
             home: dir.path().to_path_buf(),
+            managed: false,
             memory_watchdog: Some(true),
             memory_limit: Some(256 << 20),
             memory_safety_margin: Some(16 << 20),

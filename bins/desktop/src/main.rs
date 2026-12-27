@@ -5,6 +5,7 @@
 //! `check`.
 
 mod check;
+mod managed;
 mod standalone;
 
 use std::io::BufRead;
@@ -44,18 +45,29 @@ pub static MALLOC_CONF: Option<&'static libc::c_char> = Some({
 fn main() -> ExitCode {
     #[cfg(unix)]
     concord_platform::unblock_control_signals();
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
     let Some(first) = args.next() else {
         eprintln!("Arguments error");
         return ExitCode::FAILURE;
     };
-    if concord_platform::is_setuid_elevated() && (first == "-t" || first == "run") {
+    if concord_platform::is_setuid_elevated()
+        && matches!(first.as_str(), "-t" | "-d" | "-f" | "run")
+    {
         eprintln!("[ERROR] standalone modes are disabled when running setuid");
         return ExitCode::FAILURE;
     }
-    if first == "--version" && args.next().is_none() {
-        println!("{}", concord_engine::VERSION);
+    if matches!(first.as_str(), "--version" | "-v" | "version") && args.peek().is_none() {
+        match option_env!("ANDROID_CLI_LABEL") {
+            Some(label) => println!("Concord {label} ({})", concord_engine::VERSION),
+            None => println!("{}", concord_engine::VERSION),
+        }
         return ExitCode::SUCCESS;
+    }
+    if first == "-d" || first == "-f" {
+        return managed::dispatch(false, std::iter::once(first).chain(args));
+    }
+    if first == "-t" && args.peek().is_some_and(|s| s == "-d") {
+        return managed::dispatch(true, args);
     }
     if first == "-t" {
         return match check::parse(args) {

@@ -1,6 +1,6 @@
 # Concord Android CLI（非官方 ARM64 独立构建）
 
-以 Concord 7305c410 为基线的独立 CLI，移植了 FlClash-Smart v0.9.7.3 的 Smart 选路功能，不是 APK 或 libconcord.so。目标：Android 7.0+（API 24）arm64-v8a。使用 Android 系统动态链接器；不需要 FlClash。版本命令沿用上游 0.1.1，具体源码见 SOURCE_COMMIT。
+Smart 版在上游 Concord 内核上加入了 FlClash-Smart v0.9.7.3 的 Smart 选路功能。适用于 Android 7.0+（API 24）ARM64，不是 APK 或 libconcord.so，不需要 FlClash。版本号沿用上游，具体源码提交见 SOURCE_COMMIT。
 
 在电脑上核对 SHA256SUMS，将文件放进安卓 shell 有权执行且仅自己使用的新目录。不要从共享存储直接执行。以下是设备端的示例，在该目录中运行：
 

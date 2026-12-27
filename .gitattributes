@@ -5,3 +5,4 @@ crates/group/data/public-suffix/* -text
 Cargo.lock text eol=lf
 schema/*.json text eol=lf
 vendor/** -text
+android-cli/*.sh text eol=lf

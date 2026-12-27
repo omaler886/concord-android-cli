@@ -27,10 +27,10 @@ impl NetworkEpoch {
     }
 
     /// `reset` runs before anything can publish on the new epoch.
-    pub fn advance<T>(&self, reset: impl FnOnce() -> T) -> T {
+    pub fn advance<T>(&self, reset: impl FnOnce(u64) -> T) -> T {
         let mut epoch = lock(&self.0);
         *epoch += 1;
-        reset()
+        reset(*epoch)
     }
 
     /// Runs `publish` while the network is still `epoch`, which cannot move until it returns.
@@ -41,6 +41,7 @@ impl NetworkEpoch {
 }
 
 pub(crate) struct Shared {
+    pub learning: std::sync::OnceLock<Arc<crate::smart::learning::Learning>>,
     pub events: Arc<dyn EventSink>,
     pub route: Arc<dyn RouteMoved>,
     pub defaults: Arc<dyn TestDefaults>,
@@ -63,6 +64,7 @@ pub(crate) struct Shared {
 impl Shared {
     pub fn new(deps: &GroupDeps, platform: concord_config::Platform) -> Arc<Shared> {
         Arc::new(Shared {
+            learning: Default::default(),
             events: deps.events.clone(),
             route: deps.route.clone(),
             defaults: deps.options.clone(),
@@ -134,7 +136,7 @@ mod tests {
     fn the_epoch_cannot_move_during_a_publication_or_be_read_during_a_reset() {
         let network = NetworkEpoch::default();
         assert_eq!(network.publish_on(0, || network.is_held()), Some(true));
-        assert!(network.advance(|| network.is_held()));
+        assert!(network.advance(|_| network.is_held()));
         assert_eq!(network.publish_on(0, || ()), None);
     }
 }

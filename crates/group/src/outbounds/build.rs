@@ -168,6 +168,9 @@ impl Builder<'_> {
         let shared = self.shared.clone();
         let checked_at = uses.iter().filter_map(|used| used.health_check_url());
         let url = def.test_url(checked_at, &shared.default_url).clone();
+        if let Some(learning) = shared.learning.get() {
+            learning.set_test_url(&def.name, &url);
+        }
         let expected = StatusRanges::parse(&def.expected_status).unwrap_or_default();
 
         let empty_fallback = self.empty_fallback(def)?;
@@ -245,6 +248,9 @@ impl Outbounds {
     /// Takes the proxy definitions out of `profile`, freeing each as its node is built.
     pub fn build(profile: &mut Profile, deps: GroupDeps) -> Result<Arc<Outbounds>, GroupError> {
         let shared = Shared::new(&deps, profile.platform);
+        if let Some(learning) = crate::smart::learning::Learning::new(profile, &shared.home) {
+            let _ = shared.learning.set(learning);
+        }
         let factory = deps.factory.clone();
         let mut table: HashMap<Arc<str>, Entry> = HashMap::new();
         let mut node_order: Vec<Arc<str>> = Vec::new();

@@ -4,25 +4,42 @@
 #[cfg(test)]
 mod arbitration_tests;
 mod book;
+mod collector;
 #[cfg(test)]
 mod diff_tests;
+mod doubt;
+mod exits;
+mod features;
 mod flow;
 mod latency;
+pub(crate) mod learning;
+pub(crate) mod metrics;
+mod model;
 mod node;
 mod owner;
 #[cfg(test)]
+mod parity;
+mod ranking;
+#[cfg(test)]
 mod replay_tests;
+mod response;
 mod select;
 mod site;
 #[cfg(test)]
 mod site_tests;
+mod stable;
 mod stamp;
+mod store;
+mod tables;
 #[cfg(test)]
 mod tail_tests;
+mod target;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod timeline_tests;
+mod trial;
+mod weight;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -127,6 +144,12 @@ pub(crate) struct SmartState {
     flows: AtomicU64,
 }
 
+struct RankState<'a> {
+    touch: bool,
+    aligned: bool,
+    actions: &'a mut Actions,
+}
+
 impl SmartState {
     pub fn new(settings: Settings) -> Arc<SmartState> {
         Arc::new(SmartState {
@@ -134,6 +157,86 @@ impl SmartState {
             book: Mutex::new(Book::default()),
             flows: AtomicU64::new(0),
         })
+    }
+
+    fn ranked_pick(
+        &self,
+        book: &mut Book,
+        now: Stamp,
+        site: Option<&str>,
+        candidates: &CandidateView<'_>,
+        pin: Option<&str>,
+        state: RankState<'_>,
+    ) -> Option<usize> {
+        let RankState {
+            touch,
+            aligned,
+            actions,
+        } = state;
+        let order = candidates.order.as_ref()?;
+        let live = |i: usize| !select::is_ejected(&book.nodes, aligned, i, candidates.name(i), now);
+        if let Some(i) = pin
+            .and_then(|p| candidates.index_of(p))
+            .filter(|i| live(*i))
+        {
+            return Some(i);
+        }
+        actions.revoke_pin |= touch && pin.is_some_and(|p| candidates.index_of(p).is_some());
+        let demoted = |i: usize| is_demoted(book, now, site, candidates.name(i));
+        // Never fall back to a TCP-only member for UDP.
+        if let Some(i) = order
+            .iter()
+            .copied()
+            .find(|i| live(*i) && !demoted(*i))
+            .or_else(|| order.iter().copied().find(|i| live(*i)))
+            .or_else(|| site.is_none().then(|| order.first().copied()).flatten())
+        {
+            if touch {
+                if let Some(site) = site
+                    && let Some(node) = candidates.name(i)
+                {
+                    let entry = if book.sites.live(site, now).is_some() {
+                        book.sites.renew(site, now)
+                    } else {
+                        Some(book.sites.insert(site, node, now))
+                    };
+                    if let Some(entry) = entry {
+                        entry.select(
+                            node,
+                            candidates.learning_id(i),
+                            candidates.probe_ms(i),
+                            None,
+                            self.flows.load(Ordering::Relaxed),
+                        );
+                    }
+                }
+                book.track_default_names(
+                    candidates.name(i),
+                    order
+                        .iter()
+                        .copied()
+                        .find(|j| *j != i)
+                        .and_then(|j| candidates.name(j)),
+                    actions,
+                );
+            }
+            return Some(i);
+        }
+        None
+    }
+    fn align(
+        &self,
+        book: &mut Book,
+        candidates: &CandidateView<'_>,
+        now: Stamp,
+        touch: bool,
+    ) -> (bool, Actions) {
+        if !touch {
+            return (book.is_synced(candidates), Actions::default());
+        }
+        book.sites.expire(now);
+        let actions = book.judge_overdue(now, &self.settings);
+        (book.ensure_aligned(candidates, now), actions)
     }
 
     /// TCP with a site key, or UDP (`site` `None`). `touch` false is read-only: no memory update, no judgement
@@ -148,16 +251,15 @@ impl SmartState {
     ) -> (usize, Actions) {
         let settings = &self.settings;
         let mut book = lock(&self.book);
-        let mut actions = Actions::default();
-        if touch {
-            book.sites.expire(now);
-            actions.merge(book.judge_overdue(now, settings));
-        }
-        let aligned = if touch {
-            book.ensure_aligned(candidates, now)
-        } else {
-            book.is_synced(candidates)
+        let (aligned, mut actions) = self.align(&mut book, candidates, now, touch);
+        let state = RankState {
+            touch,
+            aligned,
+            actions: &mut actions,
         };
+        if let Some(i) = self.ranked_pick(&mut book, now, site, candidates, pin, state) {
+            return (i, finish(&mut book, touch, actions));
+        }
         let tolerance = f64::from(settings.tolerance_ms);
         let summarize = |book: &Book, runner_up| {
             select::summarize(
@@ -251,6 +353,20 @@ impl SmartState {
             }
         }
         (index, finish(&mut book, touch, actions))
+    }
+
+    pub(super) fn demoted_winner(
+        &self,
+        now: Stamp,
+        candidates: &CandidateView<'_>,
+    ) -> Option<Arc<str>> {
+        let (order, site) = (candidates.order.as_ref()?, candidates.site.as_deref()?);
+        let book = lock(&self.book);
+        order
+            .iter()
+            .all(|&i| is_demoted(&book, now, Some(site), candidates.name(i)))
+            .then(|| candidates.name(*order.first()?).cloned())
+            .flatten()
     }
 
     #[cfg(test)]
@@ -419,6 +535,11 @@ impl SmartState {
         Some(Duration::try_from_secs_f64(rto / 1000.0).map_or(RTO_FLOOR, |rto| rto.max(RTO_FLOOR)))
     }
 
+    pub fn ejected(&self, now: Stamp, node: &str) -> bool {
+        let book = lock(&self.book);
+        book.nodes.get(node).is_some_and(|state| state.ejected(now))
+    }
+
     /// Snapshot the live alternatives through the first certain route. Walking a group
     /// can take another book lock, so the caller walks this prefix after unlocking.
     pub fn live_untried<'a>(
@@ -455,6 +576,24 @@ impl SmartState {
         exclude: &[Arc<str>],
     ) -> Vec<usize> {
         let book = lock(&self.book);
+        if let Some(order) = &candidates.order {
+            let aligned = book.is_synced(candidates);
+            let ejected = |i| select::is_ejected(&book.nodes, aligned, i, candidates.name(i), now);
+            let all_ejected = order.iter().copied().all(ejected);
+            let mut order: Vec<usize> = order
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    (all_ejected || !ejected(i))
+                        && candidates
+                            .name(i)
+                            .is_some_and(|name| !exclude.contains(name))
+                })
+                .collect();
+            let site = candidates.site.as_deref();
+            order.sort_by_key(|&i| is_demoted(&book, now, site, candidates.name(i)));
+            return order;
+        }
         let rows = select::rows(&book.nodes, now, candidates, self.settings.half_life);
         let open = |row: &Row<'_>| !exclude.contains(row.name);
         let tolerance = f64::from(self.settings.tolerance_ms);
@@ -526,6 +665,14 @@ impl SmartState {
     pub(super) fn stash(&self, actions: Actions) {
         lock(&self.book).stash(actions);
     }
+}
+
+fn is_demoted(book: &Book, now: Stamp, site: Option<&str>, node: Option<&Arc<str>>) -> bool {
+    site.zip(node).is_some_and(|(site, node)| {
+        book.sites
+            .live(site, now)
+            .is_some_and(|entry| !entry.problem && entry.is_demoted(node))
+    })
 }
 
 fn finish(book: &mut Book, touch: bool, actions: Actions) -> Actions {

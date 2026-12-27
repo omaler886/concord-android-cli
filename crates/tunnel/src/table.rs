@@ -114,6 +114,7 @@ use delivery::Delivery;
 /// Reporting state of one connection, kept beside the record so the data path
 /// touches two atomics and never a map.
 pub struct Tracked {
+    metrics: std::sync::OnceLock<Box<SmartObservation>>,
     pub record: Arc<ConnRecord>,
     /// Set once the `Request` is queued; written only under `retired`.
     listed: AtomicBool,
@@ -122,8 +123,65 @@ pub struct Tracked {
     table: Arc<ConnTable>,
 }
 
+struct SmartObservation {
+    epoch: u64,
+    client_failed: AtomicBool,
+    client_closed: AtomicBool,
+    /// Counted as unanswered when the client left.
+    abandoned: AtomicBool,
+    dial_ms: std::sync::OnceLock<u64>,
+    patience: std::sync::OnceLock<u64>,
+    metrics: concord_group::SmartMetrics,
+    out: std::sync::Weak<concord_group::Outbounds>,
+}
+
+impl SmartObservation {
+    fn measured(&self, window: Option<(u64, u64)>) -> concord_group::SmartMeasured {
+        let mut measured = self.metrics.finish(window);
+        measured.dial_ms = self.dial_ms.get().copied();
+        measured.client_closed = self.client_closed.load(Ordering::Relaxed);
+        measured.patience = self.patience.get().copied();
+        measured
+    }
+}
+
 impl Tracked {
+    pub(crate) fn client_failed(&self) {
+        if let Some(m) = self.metrics.get() {
+            m.client_failed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn client_closed(&self) {
+        if let Some(m) = self.metrics.get() {
+            m.client_closed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// The client closed its side. A node that drops everything never closes the other one, so a
+    /// reply the client gave up on counts now rather than at an end that may not come.
+    pub(crate) fn client_left(&self) {
+        if let Some(m) = self.metrics.get()
+            && !m.abandoned.load(Ordering::Relaxed)
+            && self.record.download.load(Ordering::Relaxed) == 0
+            && let Some(out) = m.out.upgrade()
+            && out.smart_abandoned(m.epoch, &self.record, m.measured(None))
+        {
+            m.abandoned.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// The client opened with something that the server answers within this many milliseconds.
+    pub(crate) fn expect_reply(&self, patience: u64) {
+        if let Some(m) = self.metrics.get() {
+            let _ = m.patience.set(patience);
+        }
+    }
+
     pub fn uploaded(self: &Arc<Self>, bytes: u64) {
+        if let Some(m) = self.metrics.get() {
+            m.metrics.add(false, bytes);
+        }
         self.record.upload.fetch_add(bytes, Ordering::Relaxed);
         self.table
             .push(Direction::Upload, self.record.direct, bytes);
@@ -131,7 +189,18 @@ impl Tracked {
     }
 
     pub fn downloaded(self: &Arc<Self>, bytes: u64) {
-        self.record.download.fetch_add(bytes, Ordering::Relaxed);
+        let previous = self.record.download.fetch_add(bytes, Ordering::Relaxed);
+        if let Some(m) = self.metrics.get() {
+            m.metrics.add(true, bytes);
+            // A UDP association alone does not prove a working return path.
+            if previous == 0
+                && bytes > 0
+                && self.record.meta.network == concord_common::Network::Udp
+                && let Some(out) = m.out.upgrade()
+            {
+                out.smart_opened(m.epoch, &self.record);
+            }
+        }
         self.table
             .push(Direction::Download, self.record.direct, bytes);
         self.mark_dirty();
@@ -156,10 +225,55 @@ impl Drop for Tracked {
 /// Removes the connection from the table when the task that owns it ends, whichever
 /// way it ends, so a connection cannot leak out of `connection.list`.
 pub struct Registration {
+    counters: Option<concord_platform::TcpCounters>,
     tracked: Arc<Tracked>,
 }
 
 impl Registration {
+    pub(crate) fn udp_timing(self, elapsed: std::time::Duration) -> Self {
+        if let Some(m) = self.tracked.metrics.get() {
+            let _ = m.dial_ms.set(elapsed.as_millis() as u64);
+        }
+        self
+    }
+    pub(crate) fn tcp_counters(
+        mut self,
+        stream: &concord_common::BoxStream,
+        dial_ms: Option<u64>,
+    ) -> Self {
+        if let Some(m) = self.tracked.metrics.get() {
+            if let Some(ms) = dial_ms {
+                let _ = m.dial_ms.set(ms);
+            }
+            self.counters = stream
+                .tcp()
+                .and_then(concord_platform::TcpCounters::capture);
+        }
+        self
+    }
+    pub(crate) fn observe(
+        self,
+        outbounds: &Arc<concord_group::Outbounds>,
+        epoch: Option<u64>,
+    ) -> Self {
+        if outbounds.smart_learning() && outbounds.has_smart(&self.tracked.record.chains) {
+            let epoch = epoch.unwrap_or_else(|| outbounds.network_epoch());
+            let _ = self.tracked.metrics.set(Box::new(SmartObservation {
+                epoch,
+                client_failed: AtomicBool::new(false),
+                client_closed: AtomicBool::new(false),
+                abandoned: AtomicBool::new(false),
+                dial_ms: Default::default(),
+                patience: Default::default(),
+                metrics: Default::default(),
+                out: Arc::downgrade(outbounds),
+            }));
+            if self.tracked.record.meta.network == concord_common::Network::Tcp {
+                outbounds.smart_opened(epoch, &self.tracked.record);
+            }
+        }
+        self
+    }
     pub fn tracked(&self) -> &Arc<Tracked> {
         &self.tracked
     }
@@ -170,6 +284,19 @@ impl Drop for Registration {
         let table = &self.tracked.table;
         table.usage.leave(&self.tracked.record);
         self.tracked.record.settle_end();
+        if let Some(m) = self.tracked.metrics.get()
+            && !m.client_failed.load(Ordering::Relaxed)
+            // Unless a reply came after all, the end adds nothing to what counted already.
+            && (!m.abandoned.load(Ordering::Relaxed)
+                || self.tracked.record.download.load(Ordering::Relaxed) > 0)
+            && let Some(outbounds) = m.out.upgrade()
+        {
+            let window = self
+                .counters
+                .take()
+                .and_then(concord_platform::TcpCounters::window);
+            outbounds.smart_closed(m.epoch, &self.tracked.record, m.measured(window));
+        }
         self.tracked.record.close();
         table.retire(&self.tracked);
         // A destructor may deliver events while its caller's panic is still unwinding.
@@ -275,7 +402,9 @@ impl ConnTable {
         }
         self.usage.enter(&record);
         Registration {
+            counters: None,
             tracked: Arc::new(Tracked {
+                metrics: Default::default(),
                 record,
                 listed: AtomicBool::new(false),
                 retired: Mutex::new(false),

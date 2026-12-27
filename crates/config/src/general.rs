@@ -105,6 +105,9 @@ pub struct General {
     pub disable_keep_alive: bool,
     pub global_ua: String,
     pub etag_support: bool,
+    pub lgbm_auto_update: bool,
+    pub lgbm_update_interval: u32,
+    pub lgbm_url: String,
     pub geo_auto_update: bool,
     pub geo_update_interval: u32,
     pub external_controller: String,
@@ -136,6 +139,9 @@ impl Default for General {
             disable_keep_alive: false,
             global_ua: DEFAULT_GLOBAL_UA.to_string(),
             etag_support: true,
+            lgbm_auto_update: false,
+            lgbm_update_interval: 72,
+            lgbm_url: String::new(),
             geo_auto_update: false,
             geo_update_interval: 24,
             external_controller: String::new(),
@@ -236,6 +242,29 @@ impl General {
             general.global_ua = ua;
         }
         general.etag_support = f.opt_bool("etag-support")?.unwrap_or(true);
+        general.lgbm_auto_update = match f.opt_bool("lgbm-auto-update") {
+            Ok(Some(value)) => value,
+            Ok(None) => false,
+            Err(_) => {
+                f.note_skipped("lgbm-auto-update", "invalid boolean; using false");
+                false
+            }
+        };
+        general.lgbm_update_interval = match f.loose("lgbm-update-interval", 72) {
+            Ok(value) => value,
+            Err(_) => {
+                f.note_skipped("lgbm-update-interval", "invalid interval; using 72 hours");
+                72
+            }
+        };
+        general.lgbm_url = match f.opt_string("lgbm-url") {
+            Ok(Some(value)) => value,
+            Ok(None) => String::new(),
+            Err(_) => {
+                f.note_skipped("lgbm-url", "invalid URL; using the default");
+                String::new()
+            }
+        };
         general.geo_auto_update = f.boolean("geo-auto-update")?;
         general.geo_update_interval =
             f.loose("geo-update-interval", general.geo_update_interval)?;
@@ -274,6 +303,32 @@ mod tests {
             General::from_map(&general_defaults()).unwrap(),
             General::default()
         );
+    }
+
+    #[test]
+    fn malformed_optional_smart_settings_leave_other_profiles_loadable() {
+        let profile = crate::load_str(
+            concat!(
+                "mode: rule\nrules: ['MATCH,DIRECT']\n",
+                "lgbm-auto-update: []\nlgbm-update-interval: {}\nlgbm-url: []\n",
+                "profile: {smart-collector-size: []}\n"
+            ),
+            &crate::LoadOptions::default(),
+        )
+        .unwrap();
+        assert!(!profile.general.lgbm_auto_update);
+        assert_eq!(profile.general.lgbm_update_interval, 72);
+        assert!(profile.general.lgbm_url.is_empty());
+        assert_eq!(profile.smart_collector_bytes, 100 << 20);
+        let warnings = profile.warnings();
+        for key in [
+            "lgbm-auto-update",
+            "lgbm-update-interval",
+            "lgbm-url",
+            "profile.smart-collector-size",
+        ] {
+            assert!(warnings.iter().any(|w| w.path() == key), "missing {key}");
+        }
     }
 
     #[test]

@@ -37,6 +37,14 @@ pub trait DirectIo: Send {
     fn attach_owned(&mut self, _socket: &mut Option<OwnedTcp>) -> Option<Box<dyn Attached>> {
         None
     }
+
+    fn stack_failed(&self) -> bool {
+        false
+    }
+
+    fn socket_failed(&self, _err: &io::Error) -> bool {
+        false
+    }
 }
 
 /// A connection a stack serves from an attached socket.
@@ -47,6 +55,22 @@ pub trait Attached: Send {
     /// Ready once both directions closed, or with the error that ended the connection.
     /// Dropping it before then aborts the connection.
     fn poll_done(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
+
+    fn stack_failed(&self) -> bool {
+        false
+    }
+
+    fn socket_failed(&self) -> bool {
+        false
+    }
+
+    fn other_closed(&self) -> bool {
+        false
+    }
+
+    fn half_closed(&self, _stack: bool) -> bool {
+        false
+    }
 }
 
 /// The read half of a split stream.

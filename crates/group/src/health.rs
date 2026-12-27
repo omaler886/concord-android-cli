@@ -238,6 +238,25 @@ impl NodeHealth {
         })
     }
 
+    pub(crate) fn smart_delays(&self, url: &TestUrl) -> Vec<f64> {
+        self.lock()
+            .extra
+            .get(url)
+            .map(|s| {
+                s.history
+                    .iter()
+                    .map(|h| {
+                        if h.delay == 0 {
+                            65535.
+                        } else {
+                            f64::from(h.delay)
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// The global state and each tested URL's, URLs in sorted order.
     pub fn snapshot(&self) -> HealthSnapshot {
         let inner = self.lock();

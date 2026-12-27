@@ -1,6 +1,7 @@
 use dashmap::mapref::entry::Entry;
 use tokio::task::coop::consume_budget;
 
+use super::affinity::{Affinity, AffinityKey};
 use super::assoc::AssocScope;
 use super::session::{aborted, dispatch, send};
 use super::*;
@@ -56,6 +57,7 @@ pub(crate) struct UdpNat {
     /// The flows by the sweep tick each was queued under, in queueing order within a tick.
     pub(super) recency: Mutex<BTreeMap<u32, VecDeque<Recent>>>,
     pub(super) slots: DashMap<SessionKey, SessionSlot>,
+    pub(super) affinity: DashMap<AffinityKey, Affinity>,
     /// Counts the idle sweep's ticks.
     pub(super) clock: AtomicU32,
     pub(super) scanning: AtomicBool,
@@ -85,6 +87,7 @@ impl UdpNat {
             flows: DashMap::default(),
             recency: Mutex::default(),
             slots: DashMap::default(),
+            affinity: DashMap::default(),
             clock: AtomicU32::default(),
             scanning: AtomicBool::default(),
             #[cfg(test)]
@@ -492,25 +495,94 @@ pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Resu
             tracing::warn!("[UDP] Parse metadata failed: {err}");
         })?;
 
-    let deadline = Instant::now() + ASSOCIATE_TIMEOUT;
-    let preparing = datagram_target(&init.runtime, &init.state, &mut decision, deadline);
-    let (target, queries) =
-        concord_common::query_trail::traced(timeout_at(deadline, preparing)).await;
-    init.state.note_queries(queries);
-    let (target, via) = target??;
-    let spec = session::SessionSpec {
-        state: &init.state,
-        conn: init.id.conn,
-        decision: &decision,
-        live: &live,
-        reply: &init.reply,
-        scope: init.scope.as_ref(),
-        target,
-        via,
-        closing: &init.closing,
-        deadline,
-    };
-    connect_and_flush(inner, &init.runtime, &init.flow, &init.id, &spec).await
+    if !decision.smart {
+        let deadline = Instant::now() + ASSOCIATE_TIMEOUT;
+        let preparing = datagram_target(&init.runtime, &init.state, &mut decision, deadline);
+        let (target, queries) =
+            concord_common::query_trail::traced(timeout_at(deadline, preparing)).await;
+        init.state.note_queries(queries);
+        let (target, via) = target??;
+        let spec = session::SessionSpec {
+            state: &init.state,
+            conn: init.id.conn,
+            decision: &decision,
+            live: &live,
+            reply: &init.reply,
+            scope: init.scope.as_ref(),
+            target,
+            via,
+            closing: &init.closing,
+            deadline,
+        };
+        return connect_and_flush(inner, &init.runtime, &init.flow, &init.id, &spec).await;
+    }
+
+    let epoch = init.runtime.outbounds.network_epoch();
+    inner.nat.keep_exit(
+        &init.runtime.outbounds,
+        &init.id,
+        &mut decision,
+        &init.state.meta,
+    );
+    let init = &*init;
+    let live = &live;
+    let (session, target, decision) = crate::smart::associate_udp(
+        &init.runtime.outbounds,
+        &init.state,
+        decision,
+        ASSOCIATE_TIMEOUT,
+        |mut decision, deadline| async move {
+            let mut state = init.state.clone();
+            let preparing = datagram_target(&init.runtime, &state, &mut decision, deadline);
+            let (target, queries) =
+                concord_common::query_trail::traced(timeout_at(deadline, preparing)).await;
+            state.note_queries(queries);
+            let (target, via) =
+                target
+                    .map_err(io::Error::from)
+                    .and_then(|r| r)
+                    .map_err(|error| crate::smart::Missed {
+                        retry: decision.smart && concord_group::Outbounds::smart_retryable(&error),
+                        error,
+                        dialed: None,
+                    })?;
+            let spec = session::SessionSpec {
+                state: &state,
+                conn: init.id.conn,
+                decision: &decision,
+                live,
+                reply: &init.reply,
+                scope: init.scope.as_ref(),
+                target,
+                via,
+                closing: &init.closing,
+                deadline,
+            };
+            let mut dialed = None;
+            match session::session_attempt(inner, &init.runtime, &spec, &mut dialed).await {
+                Ok((session, target)) => Ok((session, target, decision)),
+                Err(error) => Err(crate::smart::Missed {
+                    error,
+                    retry: decision.smart && dialed.is_some(),
+                    dialed,
+                }),
+            }
+        },
+    )
+    .await?;
+    inner.nat.exit_opened(
+        &init.runtime.outbounds,
+        &init.id,
+        &decision,
+        &session,
+        epoch,
+    );
+    let bound = bind_flow_to_session(init.flow.clone(), &init.id, session, target, &init.reply)
+        .ok_or_else(aborted)?;
+    flush_bound(inner, &bound)
+        .await
+        .then_some(())
+        .ok_or_else(aborted)
 }
 
 pub(super) async fn connect_and_flush(

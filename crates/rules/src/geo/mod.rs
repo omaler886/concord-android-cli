@@ -424,7 +424,7 @@ impl GeoStore {
         Ok(Country::Code(name.into()))
     }
 
-    pub(crate) fn country_codes(&self, ip: IpAddr) -> Vec<String> {
+    pub fn country_codes(&self, ip: IpAddr) -> Vec<String> {
         let ip = unmap(ip);
         let mut codes = Vec::new();
         if let Some(db) = self.mmdb.load().as_ref() {
@@ -443,6 +443,13 @@ impl GeoStore {
     pub fn asn(&self, ip: IpAddr) -> Option<AsnRecord> {
         let ip = unmap(ip);
         self.asn.load().as_ref().and_then(|db| db.lookup(ip))
+    }
+
+    pub fn loaded_site_count(&self, code: &str) -> usize {
+        self.lock()
+            .get(&code.to_lowercase())
+            .and_then(Weak::upgrade)
+            .map_or(0, |s| s.count())
     }
 
     pub fn site_slot(&self, code: &str) -> Result<Arc<SiteSlot>, GeoError> {

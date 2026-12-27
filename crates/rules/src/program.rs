@@ -410,6 +410,12 @@ impl RouteProgram {
                 .map_or(0, RuleStats::heap_bytes)
     }
 
+    pub fn provider_rule_count(&self, name: &str) -> usize {
+        self.providers
+            .upgrade()
+            .and_then(|p| p.get(name))
+            .map_or(0, |s| s.count())
+    }
     pub fn provider_memory(&self) -> Option<(usize, u64)> {
         self.providers.upgrade()?.memory_usage()
     }

@@ -14,6 +14,8 @@ use tokio::task::coop::poll_proceed;
 use tokio::time::{Instant, Sleep, sleep};
 use tokio_util::sync::CancellationToken;
 
+mod handover;
+use handover::{Handover, poll_attached, report};
 mod stack;
 use stack::{Attach, attach};
 
@@ -26,6 +28,14 @@ const ATTACHED_REPORT: Duration = Duration::from_secs(1);
 pub trait Meter: Send + Sync {
     fn on_upload(&self, bytes: u64);
     fn on_download(&self, bytes: u64);
+
+    /// Only a fault attributable to the first stream, never an ambiguous copy error.
+    fn on_first_error(&self) {}
+
+    fn on_first_closed(&self) {}
+
+    /// Called once after accounting for all bytes received before the first EOF.
+    fn on_first_eof(&self) {}
 
     /// The increase in the stack's download total. The time of the first byte is unknown.
     fn on_reported_download(&self, bytes: u64) {
@@ -87,12 +97,37 @@ impl From<io::ErrorKind> for Fault {
 }
 
 impl Fault {
-    fn end(self, direction: Direction, up: &Half) -> RelayEnd {
+    fn explain(
+        &self,
+        first: &mut dyn Stream,
+        second: &mut dyn Stream,
+        up: &Half,
+        meter: &dyn Meter,
+    ) {
+        if matches!(up.phase, Phase::ReadDone | Phase::Finished) {
+            meter.on_first_closed();
+        }
+        if let Fault::Unknown(err) = self
+            && (first.direct().is_some_and(|direct| direct.stack_failed())
+                || (first.tcp().is_some()
+                    && second
+                        .direct()
+                        .is_some_and(|direct| direct.socket_failed(err))))
+        {
+            meter.on_first_error();
+        }
+    }
+
+    fn end(self, direction: Direction, up: &Half, meter: &dyn Meter) -> RelayEnd {
         let (err, second) = match (self, direction) {
             (Fault::Sink(err), Direction::Upload) | (Fault::Source(err), Direction::Download) => {
                 (err, true)
             }
-            (Fault::Source(err) | Fault::Sink(err) | Fault::Unknown(err), _) => (err, false),
+            (Fault::Source(err), Direction::Upload) | (Fault::Sink(err), Direction::Download) => {
+                meter.on_first_error();
+                (err, false)
+            }
+            (Fault::Unknown(err), _) => (err, false),
         };
         if second && matches!(up.phase, Phase::Reading) {
             RelayEnd::SecondFailed(err)
@@ -617,37 +652,6 @@ impl Half {
     }
 }
 
-struct Handover {
-    handle: Box<dyn Attached>,
-    stack_first: bool,
-    /// Upload and download the copy path moved before the stack took the socket.
-    base: (u64, u64),
-}
-
-/// What an attached connection moved since the last report, as upload and download.
-fn report(handover: &Handover, up: &mut Half, down: &mut Half, meter: &dyn Meter) -> bool {
-    let (to_socket, from_socket) = handover.handle.moved();
-    let (moved_up, moved_down) = if handover.stack_first {
-        (to_socket, from_socket)
-    } else {
-        (from_socket, to_socket)
-    };
-    let (upload, download) = (handover.base.0 + moved_up, handover.base.1 + moved_down);
-    let (new_up, new_down) = (
-        upload.saturating_sub(up.total),
-        download.saturating_sub(down.total),
-    );
-    if new_up > 0 {
-        meter.on_upload(new_up);
-    }
-    if new_down > 0 {
-        meter.on_reported_download(new_down);
-    }
-    up.total = upload;
-    down.total = download;
-    new_up > 0 || new_down > 0
-}
-
 /// Copies both ways until both sides have closed. When one side reaches EOF its
 /// write half is shut down on the other stream, and the other direction runs until its own EOF.
 pub async fn relay(
@@ -665,6 +669,7 @@ pub async fn relay(
     let mut attach_off = false;
     let mut ticker: Option<Pin<Box<Sleep>>> = None;
     let mut first_finished = None;
+    let mut first_eof = false;
 
     let end = poll_fn(|cx| {
         if cancelled.as_mut().poll(cx).is_ready() {
@@ -687,18 +692,15 @@ pub async fn relay(
             }
         }
         if let Some(handover) = attached.as_mut() {
-            let done = handover.handle.poll_done(cx);
-            report(handover, &mut up, &mut down, meter);
-            match done {
-                Poll::Ready(Ok(())) => return Poll::Ready(RelayEnd::Eof),
-                Poll::Ready(Err(err)) => return Poll::Ready(RelayEnd::Error(err)),
-                Poll::Pending => {}
-            }
-            let tick = ticker.get_or_insert_with(|| Box::pin(sleep(ATTACHED_REPORT)));
-            while tick.as_mut().poll(cx).is_ready() {
-                tick.as_mut().reset(Instant::now() + ATTACHED_REPORT);
-            }
-            return Poll::Pending;
+            return poll_attached(
+                cx,
+                handover,
+                &mut up,
+                &mut down,
+                meter,
+                &mut first_eof,
+                &mut ticker,
+            );
         }
         let a = a.as_deref_mut().expect("copy retains its first stream");
         let b = b.as_deref_mut().expect("copy retains its second stream");
@@ -719,7 +721,8 @@ pub async fn relay(
             if !up.finished() {
                 match up.poll(cx, &mut *a, &mut *b, &on_upload) {
                     Poll::Ready(Err(fault)) => {
-                        return Poll::Ready(fault.end(Direction::Upload, &up));
+                        fault.explain(&mut *a, &mut *b, &up, meter);
+                        return Poll::Ready(fault.end(Direction::Upload, &up, meter));
                     }
                     Poll::Ready(Ok(Step::Progress)) => progressed = true,
                     Poll::Ready(Ok(Step::Finished)) => {
@@ -731,7 +734,8 @@ pub async fn relay(
             if !down.finished() {
                 match down.poll(cx, &mut *b, &mut *a, &on_download) {
                     Poll::Ready(Err(fault)) => {
-                        return Poll::Ready(fault.end(Direction::Download, &up));
+                        fault.explain(&mut *a, &mut *b, &up, meter);
+                        return Poll::Ready(fault.end(Direction::Download, &up, meter));
                     }
                     Poll::Ready(Ok(Step::Progress)) => progressed = true,
                     Poll::Ready(Ok(Step::Finished)) => {
@@ -749,6 +753,10 @@ pub async fn relay(
             if let Some(budget) = budget {
                 budget.made_progress();
             }
+        }
+        if !first_eof && matches!(up.phase, Phase::ReadDone | Phase::Finished) {
+            first_eof = true;
+            meter.on_first_eof();
         }
         Poll::Pending
     })

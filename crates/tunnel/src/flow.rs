@@ -62,6 +62,8 @@ pub(crate) struct FlowState {
     pub resolved: Vec<IpAddr>,
     pub mesh_use: MeshUse,
     pub timing: ConnTiming,
+    pub smart_epoch: Option<u64>,
+    pub smart_dial_ms: Option<u64>,
     pub dns_queries: Vec<u64>,
     /// The walk may ask nobody: what it would have to ask for fails it.
     pub cached_only: bool,
@@ -146,6 +148,8 @@ impl FlowState {
             resolved: Vec::new(),
             mesh_use: MeshUse::Allowed,
             timing: ConnTiming::start(),
+            smart_epoch: None,
+            smart_dial_ms: None,
             dns_queries: Vec::new(),
             cached_only: false,
         }

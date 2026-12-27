@@ -125,6 +125,15 @@ pub struct Special {
     pub rules: Option<Arc<str>>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct SmartDestination {
+    pub asn_ip: Option<IpAddr>,
+    pub rule_count: usize,
+    pub rule: Arc<str>,
+    pub payload: Arc<str>,
+    pub ip: Option<IpAddr>,
+    pub host: Arc<str>,
+}
 #[derive(Clone, Debug)]
 pub struct InboundInfo {
     pub kind: InboundKind,
@@ -140,6 +149,8 @@ pub struct InboundInfo {
     pub special: Option<Arc<Special>>,
     /// Whether this flow's datagrams arrive over a TCP stream (so `src` is a TCP peer port).
     pub tcp_carried: bool,
+    /// Per-flow rule context, populated by the tunnel after fake-IP reversal.
+    pub smart_destination: Option<Arc<SmartDestination>>,
 }
 
 impl InboundInfo {
@@ -154,6 +165,7 @@ impl InboundInfo {
             user_agent: None,
             special: None,
             tcp_carried: false,
+            smart_destination: None,
         }
     }
 

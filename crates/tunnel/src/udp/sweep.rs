@@ -39,9 +39,14 @@ pub(super) async fn scan(inner: Arc<Inner>) {
             .collect();
         finish_expired(expired_flows, expired_sessions);
         nat.forget_departed();
+        nat.affinity.retain(|_, kept| {
+            kept.observe();
+            kept.holds()
+        });
 
         let empty = || nat.flows.is_empty() && nat.slots.is_empty();
         if empty() {
+            nat.affinity.clear();
             nat.scanning.store(false, Ordering::Release);
             if empty() || nat.scanning.swap(true, Ordering::AcqRel) {
                 return;

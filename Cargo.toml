@@ -139,6 +139,7 @@ shake = "0.1"
 hyper = { version = "1.12", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http = "1"
+httpdate = "1"
 httparse = "1"
 http-body-util = "0.1"
 h2 = "0.4.20"

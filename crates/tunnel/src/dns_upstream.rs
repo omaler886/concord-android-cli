@@ -198,6 +198,7 @@ impl UpstreamDialer for Dialing {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Upstream<'a> {
     pub lookup: &'a dyn UpstreamLookup,
     pub selected: Option<Address>,

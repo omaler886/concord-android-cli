@@ -49,6 +49,9 @@ const SAMPLES: &[(&str, &str)] = &[
     ("disable-keep-alive", "disable-keep-alive: true"),
     ("global-ua", "global-ua: sample/1.0"),
     ("etag-support", "etag-support: false"),
+    ("lgbm-auto-update", "lgbm-auto-update: true"),
+    ("lgbm-update-interval", "lgbm-update-interval: 48"),
+    ("lgbm-url", "lgbm-url: https://a.test/Model.bin"),
     ("geo-auto-update", "geo-auto-update: true"),
     ("geo-update-interval", "geo-update-interval: 48"),
     ("memory-watchdog", "memory-watchdog: true"),
@@ -347,6 +350,10 @@ const SAMPLES: &[(&str, &str)] = &[
         "mesh.tailscale.routing-mark",
         "mesh: {tailscale: {enable: true, routing-mark: 6666}}",
     ),
+    (
+        "profile.smart-collector-size",
+        "profile: {smart-collector-size: 50}",
+    ),
     ("profile.store-selected", "profile: {store-selected: false}"),
     ("profile.store-fake-ip", "profile: {store-fake-ip: true}"),
 ];
@@ -554,44 +561,43 @@ fn group_health_keys_have_applied_tiers_and_change_typed_definitions() {
 }
 
 #[test]
-fn smart_group_keys_have_tiers_and_the_unsupported_ones_warn() {
+fn smart_group_keys_are_applied() {
     let text = |options: &str| {
         format!("proxy-groups: [{{name: g, type: smart, proxies: [DIRECT], {options}}}]")
     };
     let base = load_str(&text(""), &LoadOptions::default()).unwrap();
-    assert_eq!(
-        concord_config::keys::GROUP.of("policy-priority"),
-        Some(Tier::T0)
-    );
+    for key in [
+        "policy-priority",
+        "uselightgbm",
+        "prefer-asn",
+        "collectdata",
+        "sample-rate",
+    ] {
+        assert_eq!(concord_config::keys::GROUP.of(key), Some(Tier::T0), "{key}");
+    }
+    assert_eq!(f64::from_bits(base.groups[0].sample_rate_bits), 1.0);
+    assert!(!base.groups[0].collect_data && !base.groups[0].use_lightgbm);
     let changed = load_str(&text("policy-priority: 'hk:1.5'"), &LoadOptions::default()).unwrap();
     assert_ne!(changed.groups[0], base.groups[0]);
     assert!(changed.warnings().is_empty());
-    for key in ["uselightgbm", "collectdata", "sample-rate", "prefer-asn"] {
-        assert_eq!(concord_config::keys::GROUP.of(key), Some(Tier::T2), "{key}");
-        let warned = load_str(&text(&format!("{key}: true")), &LoadOptions::default()).unwrap();
-        assert!(
-            warned
-                .warnings()
-                .iter()
-                .any(|w| w.path() == format!("proxy-groups.g.{key}") && w.code() == "not_applied"),
-            "{key}"
-        );
-    }
+    let enabled = load_str(
+        &text("uselightgbm: true, collectdata: true, sample-rate: 0.5, prefer-asn: true"),
+        &LoadOptions::default(),
+    )
+    .unwrap();
+    assert!(enabled.warnings().is_empty());
+    assert_eq!(f64::from_bits(enabled.groups[0].sample_rate_bits), 0.5);
 }
 
 #[test]
-fn smart_collector_and_lgbm_keys_are_warned_as_unsupported() {
-    for (text, path) in [
-        ("lgbm-url: https://x", "lgbm-url"),
-        (
-            "profile: {smart-collector-size: 50}",
-            "profile.smart-collector-size",
-        ),
-    ] {
-        let (_, warnings) = loaded(text).unwrap();
-        assert!(
-            warnings.contains(&(path.to_string(), "unsupported_key")),
-            "{path}"
-        );
-    }
+fn smart_resources_are_applied() {
+    let cfg = load_str(
+        "lgbm-url: https://x\nlgbm-auto-update: true\nlgbm-update-interval: 36\nprofile: {smart-collector-size: 0.5}",
+        &LoadOptions::default(),
+    ).unwrap();
+    assert!(cfg.warnings().is_empty());
+    assert_eq!(cfg.general.lgbm_url, "https://x");
+    assert!(cfg.general.lgbm_auto_update);
+    assert_eq!(cfg.general.lgbm_update_interval, 36);
+    assert_eq!(cfg.smart_collector_bytes, 524288);
 }

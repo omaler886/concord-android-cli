@@ -31,6 +31,7 @@ use crate::provider::{self, ProviderNodes, ProxyProvider};
 use crate::shared::Shared;
 
 pub use self::select::{Prepared, SelectError, Staged};
+pub use self::smart::SmartRetries;
 
 pub(crate) enum Entry {
     Leaf(Arc<Leaf>),
@@ -322,7 +323,7 @@ impl Outbounds {
         chains: Chains,
     ) -> Resolved {
         match self.lookup(name) {
-            Some(Found::Node(node)) => self.walk_with(node, flow, host, touch, chains),
+            Some(Found::Node(node)) => self.walk_with(node, flow, host, touch, chains, false),
             Some(Found::Ghost(ghost)) => Resolved::Rejected(Arc::from(format!(
                 "proxy {} is not supported by this core: {}",
                 ghost.name, ghost.reason
@@ -338,16 +339,17 @@ impl Outbounds {
         host: Option<&str>,
         touch: Touch,
     ) -> Resolved {
-        self.walk_with(start, flow, host, touch, Chains::Build)
+        self.walk_with(start, flow, host, touch, Chains::Build, false)
     }
 
     pub(crate) fn udp_of(&self, node: &Node) -> bool {
         let flow = dummy_flow(Address::new("", 0), Network::Tcp);
-        self.walk_nodes(node.clone(), &flow, None, Touch::No, |node| match node {
+        let capability = |node| match node {
             Node::Leaf(leaf) => Break(leaf.info().udp),
             Node::Group(group) => group.udp_decision().map_or(Continue(group), Break),
-        })
-        .unwrap_or(false)
+        };
+        self.walk_nodes(node.clone(), &flow, None, Touch::No, false, capability)
+            .unwrap_or(false)
     }
 
     /// Visit before picking: a group can answer a capability query without selecting a member.
@@ -357,6 +359,7 @@ impl Outbounds {
         flow: &FlowMeta,
         host: Option<&str>,
         touch: Touch,
+        mut smart_udp: bool,
         mut visit: impl FnMut(Node) -> ControlFlow<T, Arc<Group>>,
     ) -> Result<T, Arc<str>> {
         // Cycles are refused at load, as mihomo does, so a walk visits each entry at most once.
@@ -369,6 +372,12 @@ impl Outbounds {
                 Pick::Node(next) => next,
                 Pick::Rejected { reason, .. } => return Err(reason),
             };
+            if flow.network == Network::Udp {
+                smart_udp |= group.is_smart();
+                if smart_udp && group.is_load_balance() {
+                    node = self.smart_udp_pick(&group, node, flow, host);
+                }
+            }
         }
         Err(Arc::from("proxy groups are nested too deep"))
     }
@@ -380,16 +389,22 @@ impl Outbounds {
         host: Option<&str>,
         touch: Touch,
         chains: Chains,
+        from_smart: bool,
     ) -> Resolved {
         let mut path = Hops::new();
         let mut passed = Passed::default();
-        let leaf = match self.walk_nodes(start, flow, host, touch, |node| match node {
+        let mut smart = from_smart;
+        let leaf = match self.walk_nodes(start, flow, host, touch, from_smart, |node| match node {
             Node::Leaf(leaf) => Break(leaf),
             Node::Group(group) => {
                 if chains == Chains::Build {
                     path.push(group.name().clone());
                 }
                 passed.enter(&group);
+                smart |= group.is_smart();
+                if smart && flow.network == Network::Udp && group.disable_udp() {
+                    passed.udp = Some(false);
+                }
                 Continue(group)
             }
         }) {
@@ -403,7 +418,9 @@ impl Outbounds {
             Chains::Build => route_chains(&leaf, path),
             Chains::Skip => Default::default(),
         };
-        Resolved::Route(passed.route(&leaf, chains))
+        let mut route = passed.route(&leaf, chains);
+        route.udp &= !smart || flow.network != Network::Udp || leaf.info().udp;
+        Resolved::Route(route)
     }
 
     /// `"name" Type addr`, the identity a probe reports as the exit. A load
@@ -549,6 +566,9 @@ impl Outbounds {
             return;
         }
         let weak = Arc::downgrade(self);
+        if let Some(learning) = self.shared.learning.get() {
+            learning.start(&self.shared, stop.child_token(), weak.clone());
+        }
         let refresher_stop = stop.child_token();
         let refresher_owner = weak.clone();
         let mut due = self.smart_due();

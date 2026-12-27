@@ -1213,6 +1213,101 @@ async fn a_socket_handed_over_as_the_connection_resets_is_released() {
         matches!(&done, Poll::Ready(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionReset),
         "{done:?}"
     );
+    assert!(attached.stack_failed(), "the client reset it");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_attached_connection_tells_which_side_closed_first() {
+    use concord_common::DirectIo;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::Context;
+
+    struct Woken(AtomicBool);
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    for client_closes in [true, false] {
+        let mut link = Link::new(0, 0);
+        let (client_addr, server_addr) = addrs();
+        let mut client = link
+            .client
+            .connect(client_addr, server_addr, Congestion::Cubic)
+            .unwrap();
+        drive(&mut link, |l| !l.accepted.is_empty(), 10).await;
+        let mut server = link.accepted.pop().unwrap();
+        let (near, mut far) = concord_test_support::tcp_pair().await;
+        let mut attached = server.attach_owned(&mut Some(near.into())).unwrap();
+        client.write_all(b"hello").await.unwrap();
+        run_for(&mut link, Duration::from_millis(50)).await;
+        assert!(!attached.half_closed(true) && !attached.half_closed(false));
+        let woken = Arc::new(Woken(AtomicBool::new(false)));
+        let waker = woken.clone().into();
+        let mut cx = Context::from_waker(&waker);
+        assert!(attached.poll_done(&mut cx).is_pending());
+        if client_closes {
+            client.shutdown().await.unwrap();
+        } else {
+            far.shutdown().await.unwrap();
+        }
+        drive(&mut link, |_| attached.half_closed(client_closes), 10).await;
+        assert!(woken.0.load(Ordering::Relaxed), "the relay is told");
+        assert!(!attached.half_closed(!client_closes));
+        assert_eq!(attached.moved(), (5, 0));
+        assert!(attached.poll_done(&mut cx).is_pending());
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_attached_connection_tells_a_reset_client_from_a_reset_socket() {
+    use concord_common::DirectIo;
+    use std::task::{Context, Poll};
+
+    for client_resets in [true, false] {
+        let mut link = Link::new(0, 0);
+        let (client_addr, server_addr) = addrs();
+        let mut client = link
+            .client
+            .connect(client_addr, server_addr, Congestion::Cubic)
+            .unwrap();
+        drive(&mut link, |l| !l.accepted.is_empty(), 10).await;
+        let mut server = link.accepted.pop().unwrap();
+        let (near, mut far) = concord_test_support::tcp_pair().await;
+        let mut attached = server.attach_owned(&mut Some(near.into())).unwrap();
+        far.write_all(b"reply").await.unwrap();
+        run_for(&mut link, Duration::from_millis(50)).await;
+        assert!(!attached.stack_failed());
+        // An application that leaves the reply unread resets its connection.
+        let client = if client_resets {
+            drop(client);
+            None
+        } else {
+            let mut reply = [0; 5];
+            client.read_exact(&mut reply).await.unwrap();
+            far.set_zero_linger().unwrap();
+            drop(far);
+            Some(client)
+        };
+        let mut failed = false;
+        drive(
+            &mut link,
+            |_| {
+                let waker = futures_util::task::noop_waker();
+                let done = attached.poll_done(&mut Context::from_waker(&waker));
+                failed |= matches!(done, Poll::Ready(Err(_)));
+                failed
+            },
+            10,
+        )
+        .await;
+        assert_eq!(attached.stack_failed(), client_resets);
+        assert_eq!(attached.socket_failed(), !client_resets);
+        assert!(!attached.other_closed(), "neither side had closed");
+        drop(client);
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

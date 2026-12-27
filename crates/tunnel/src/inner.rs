@@ -15,7 +15,7 @@ use crate::flow::{FlowState, MeshUse, pre_handle};
 use crate::metered::{Metered, MeteredSession};
 use crate::route::{Decision, route};
 use crate::runtime::{Inner, LiveOptions, Runtime};
-use crate::smart::Associating;
+use crate::smart::{self, Associating};
 use crate::table::closed_while_dialing;
 use crate::target::{prepare, stream_target};
 use crate::tcp::{
@@ -112,7 +112,12 @@ async fn dial_own(
     let registration = inner
         .table
         .register_under(record_of(&flow, &decision, &remote), own.closing)
-        .ok_or_else(closed_while_dialing)?;
+        .ok_or_else(closed_while_dialing)?
+        .observe(&runtime.outbounds, flow.smart_epoch)
+        .tcp_counters(&remote, flow.smart_dial_ms);
+    if own.lookup.is_some() {
+        registration.tracked().expect_reply(smart::DNS_PATIENCE);
+    }
     let stream = Box::new(Metered::new(remote, registration));
     Ok((stream, decision, flow))
 }
@@ -124,13 +129,72 @@ pub(crate) async fn associate_inner(
     own: Own<'_>,
 ) -> io::Result<Arc<dyn PacketSession>> {
     let mut flow = own.flow(Network::Udp, runtime)?;
-    let mut decision = route(&mut flow, runtime, &own.live, Touch::Yes).await?;
-    let deadline = Instant::now() + DIAL_TIMEOUT;
+    let decision = route(&mut flow, runtime, &own.live, Touch::Yes).await?;
+    let (decision, session, sent, elapsed) = if decision.smart {
+        flow.smart_epoch = Some(runtime.outbounds.network_epoch());
+        smart::associate_udp(
+            &runtime.outbounds,
+            &flow,
+            decision,
+            DIAL_TIMEOUT,
+            |decision, deadline| {
+                let flow = &flow;
+                async move {
+                    associate_once(inner, runtime, flow, decision, deadline)
+                        .await
+                        .map_err(|error| smart::Missed {
+                            retry: concord_group::Outbounds::smart_retryable(&error),
+                            error,
+                            dialed: None,
+                        })
+                }
+            },
+        )
+        .await?
+    } else {
+        associate_once(
+            inner,
+            runtime,
+            &flow,
+            decision,
+            Instant::now() + DIAL_TIMEOUT,
+        )
+        .await?
+    };
+    flow.timing.mark(ConnStep::DialEnd);
+    let destination = server_host(&decision.leaf.info().addr);
+    let record = new_record(&flow, &decision, destination, sent.addr.ip());
+    let registration = inner
+        .table
+        .register_under(record, own.closing)
+        .ok_or_else(closed_while_dialing)?
+        .observe(&runtime.outbounds, flow.smart_epoch)
+        .udp_timing(elapsed);
+    Ok(Arc::new(MeteredSession {
+        inner: session,
+        registration,
+        aimed: (own.target.clone(), sent),
+    }))
+}
+
+async fn associate_once(
+    inner: &Inner,
+    runtime: &Runtime,
+    flow: &FlowState,
+    mut decision: Decision,
+    deadline: Instant,
+) -> io::Result<(
+    Decision,
+    Arc<dyn PacketSession>,
+    UdpTarget<Address>,
+    std::time::Duration,
+)> {
+    let started = Instant::now();
     flow.timing.mark(ConnStep::DialStart);
-    let routed = decision.aim(&flow);
-    let preparing = prepare(runtime, &flow, &mut decision, routed);
+    let routed = decision.aim(flow);
+    let preparing = prepare(runtime, flow, &mut decision, routed);
     let prepared = timeout_at(deadline, preparing).await??;
-    let cx = prepared.dial_cx(&flow, &decision, deadline)?;
+    let cx = prepared.dial_cx(flow, &decision, deadline)?;
     let hint = prepared.udp_target(&decision);
     let attempt = Associating::begin(inner, &runtime.outbounds, &decision);
     let associating = prepared.via.associate(decision.leaf.as_ref(), &cx, hint);
@@ -141,21 +205,10 @@ pub(crate) async fn associate_inner(
         Ok(associated) => associated,
         Err(err) => {
             attempt.failed(inner, &runtime.outbounds, &decision, &err);
-            return Err(FailedDial::logged(&flow, decision, err).error);
+            return Err(FailedDial::logged(flow, decision, err).error);
         }
     };
     let addr = addr.clone();
     let sent = UdpTarget { addr, exit };
-    flow.timing.mark(ConnStep::DialEnd);
-    let destination = server_host(&decision.leaf.info().addr);
-    let record = new_record(&flow, &decision, destination, sent.addr.ip());
-    let registration = inner
-        .table
-        .register_under(record, own.closing)
-        .ok_or_else(closed_while_dialing)?;
-    Ok(Arc::new(MeteredSession {
-        inner: session,
-        registration,
-        aimed: (own.target.clone(), sent),
-    }))
+    Ok((decision, session, sent, started.elapsed()))
 }

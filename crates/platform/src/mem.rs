@@ -463,6 +463,30 @@ pub fn disable_thp() {
     }
 }
 
+/// Fraction used for Smart cache budgeting. Unknown capacity uses the upstream 50% fallback.
+pub fn smart_memory_pressure() -> f64 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Ok(text) = std::fs::read_to_string("/proc/meminfo")
+        && let Some(total) = status_bytes(&text, "MemTotal:").filter(|&n| n > 0)
+        && let Some(free) = parse_meminfo_available(&text)
+    {
+        return total.saturating_sub(free) as f64 / total as f64;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: zero-initialized output has the ABI size in dwLength.
+        unsafe {
+            let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+            status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+            if GlobalMemoryStatusEx(&mut status) != 0 && status.ullTotalPhys > 0 {
+                return status.ullTotalPhys.saturating_sub(status.ullAvailPhys) as f64
+                    / status.ullTotalPhys as f64;
+            }
+        }
+    }
+    0.5
+}
 #[cfg(test)]
 mod tests {
     use super::*;

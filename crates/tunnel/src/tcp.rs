@@ -39,6 +39,20 @@ const FIRST_BYTES_MAX: usize = 4 * 1024;
 pub(crate) struct TrackedMeter<'a>(pub(crate) &'a Arc<Tracked>);
 
 impl Meter for TrackedMeter<'_> {
+    fn on_first_error(&self) {
+        // One that had waited long enough gave up like one that closes.
+        self.0.client_left();
+        self.0.client_failed();
+    }
+
+    fn on_first_closed(&self) {
+        self.0.client_closed();
+    }
+
+    fn on_first_eof(&self) {
+        self.0.client_left();
+    }
+
     fn on_upload(&self, bytes: u64) {
         self.0.uploaded(bytes);
     }
@@ -81,8 +95,16 @@ pub(crate) async fn handle(
     let Some(registration) = inner.table.register_under(record, &closing) else {
         return;
     };
+    let registration = registration
+        .observe(&runtime.outbounds, flow.smart_epoch)
+        .tcp_counters(&remote, flow.smart_dial_ms);
     let tracked = registration.tracked();
     drop(runtime);
+    if decision.smart
+        && let Some(patience) = smart::patience(&head, tracked.record.meta.dst_port)
+    {
+        tracked.expect_reply(patience);
+    }
     let tap = tap.map(|tap| smart::classify(tap, &head));
     let local: BoxStream = if head.is_empty() {
         // Empty, it can still own the room reserved for the first bytes, for as long as the relay.

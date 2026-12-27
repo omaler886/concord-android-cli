@@ -27,6 +27,53 @@
 | `group::smart::SITE_PROBLEM_NODES` | 3 | B | Analogue: vernesong/mihomo Alpha `6a80483` calls a host a site problem once 3 nodes failed for it (hostBackoffMinNodes, `component/smart/response.go:50-53`); mihomo and sing-box have no smart group. |
 | `group::smart::SITE_TTL` | 1 h | A | Surge manual, Smart Group section (`https://manual.nssurge.com/policy-groups/smart.html`): the node chosen for a site is remembered for about one hour; each use renews it. |
 | `group::smart::T_FAIL_GAIN` | 0.125 | A | RFC 6298 §2: the smoothing gain 1/8 of SRTT, applied to the time booked failures took. |
+| `group::outbounds::smart::SmartRetries::MAX_ATTEMPTS` | 5 | B | FlClash-Smart Rust core `b6d037f7` `crates/group/src/outbounds/smart.rs:81` (after `concord/integration.patch:2667`): three single-member rounds then two batches for unpinned TCP. |
+| `group::outbounds::smart::SmartRetries::TUNNEL_CALLS` | 10 | B | FlClash-Smart Rust core `b6d037f7` `crates/group/src/outbounds/smart.rs:72` (after `concord/integration.patch:2658`): outer call budget, separate from the group rounds. |
+| `group::smart::doubt::LIMIT` | 4096 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/doubt.rs:10`: site history capacity. |
+| `group::smart::doubt::BACKOFF` | `[900, 14400, 86400]` | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/doubt.rs:13`: seconds a corroborated failure moves a member back. |
+| `group::smart::doubt::CUTS` | 3 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/doubt.rs:60`: successive interrupted replies before trying another exit. |
+| `group::smart::doubt::MOVES` | 6 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/doubt.rs:61`: unsuccessful exit changes before limiting trials. |
+| `group::smart::doubt::CURED` | 20 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/doubt.rs:63`: complete replies confirming recovery. |
+| `group::smart::doubt::DAY` | 86400 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/doubt.rs:64`: daily cooldown in seconds. |
+| `group::smart::doubt::PROVEN` | 600 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/doubt.rs:66`: lifetime of reply evidence, seconds. |
+| `group::smart::doubt::OUTAGE` | 300 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/doubt.rs:81`: seconds to exempt a group-wide outage. |
+| `group::smart::doubt::SITES` | 3 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/doubt.rs:83`: consecutive distinct sites before suspecting the member. |
+| `group::smart::doubt::SILENT` | `[120, 900, 14400, 86400]` | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/doubt.rs:85`: silent-member backoff in seconds. |
+| `group::smart::exits::LIMIT` | 4096 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/exits.rs:66`: exit evidence capacity. |
+| `group::smart::features::OPENING` | 0.0625 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/features.rs:7`: transfer opening threshold, 64 KiB in MiB. |
+| `group::smart::features::History::observe::HALF` | 4611686018427387903 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/features.rs:225`: half the signed counter maximum for safe history accumulation. |
+| `group::smart::learning::HANDOVER` | 10 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/learning.rs:108`: seconds of suspect evidence around a link change. |
+| `group::smart::learning::FLOOD` | 50 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/learning.rs:109`: failure burst threshold. |
+| `group::smart::learning::DNS_PAUSE` | 30 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/learning.rs:110`: seconds before retrying an optional ASN lookup. |
+| `group::smart::learning::SETTLED` | 5000 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/learning.rs:250`: inactivity in milliseconds for classifying a late reset. |
+| `group::smart::model::LIMIT` | 64 MiB | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/model.rs:6`: maximum model input. |
+| `group::smart::model::SHIFT` | 5 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/model.rs:15`: category word index shift for 32-bit split bitsets. |
+| `group::smart::model::MASK` | 31 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/model.rs:16`: bit position within a category word. |
+| `group::smart::response::LIMIT` | 4096 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/response.rs:176`: response evidence capacity. |
+| `group::smart::response::CONTROLS` | 3 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/response.rs:196`: control members after a refusal. |
+| `group::smart::response::TRIAL` | 60 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/response.rs:198`: seconds for a comparison to complete. |
+| `group::smart::response::VOUCHED` | 120 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/response.rs:200`: seconds an answer can corroborate another route's refusal. |
+| `group::smart::store::LIMIT` | 4096 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/store.rs:17`: target record capacity. |
+| `group::smart::store::VERSION` | 2 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/store.rs:19`: history version excluding unconfirmed network failures. |
+| `group::smart::store::NO_REPLY_TTL` | 30 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/store.rs:20`: seconds before unanswered history expires. |
+| `group::smart::store::MAX_FILE` | 16 MiB | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/store.rs:21`: snapshot byte limit. |
+| `group::smart::store::WEEK` | 604800 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/store.rs:22`: retention in seconds. |
+| `group::smart::store::CLEANUP` | 7200 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/store.rs:23`: cleanup interval in seconds. |
+| `group::smart::store::UNSTABLE` | 720 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/store.rs:25`: unstable history window in seconds. |
+| `group::smart::store::SKEW` | 300 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/store.rs:28`: clock skew allowance in seconds. |
+| `group::smart::target::LIMIT` | 4096 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/target.rs:134`: target cache capacity. |
+| `group::smart::trial::SHARE` | 4 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/trial.rs:16`: one connection in four samples another member during a trial. |
+| `group::smart::trial::SCOUTS` | 2 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/trial.rs:17`: maximum such attempts per second. |
+| `group::smart::trial::MISSES` | 3 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/trial.rs:20`: missed replies per corroboration round. |
+| `group::smart::trial::ROUNDS` | 2 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/trial.rs:21`: require repeated evidence before demotion. |
+| `group::smart::trial::STEPS` | `[120, 900, 14400, 86400]` | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/trial.rs:23`: trial backoff in seconds. |
+| `group::smart::trial::DAY` | 86400 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/trial.rs:24`: daily retry interval in seconds. |
+| `group::smart::trial::STALE` | 600 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/trial.rs:26`: idle trial expiry in seconds. |
+| `group::smart::trial::DIALING` | 6 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/trial.rs:28`: seconds for an outstanding trial dial to finish. |
+| `group::smart::trial::WATCHED` | 256 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/trial.rs:29`: open connections monitored for replies. |
+| `group::smart::trial::SENT` | 4096 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/trial.rs:30`: remembered trial choices. |
+| `group::smart::trial::SILENT` | 50 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/trial.rs:32`: unanswered connections that start a trial. |
+| `group::smart::weight::ALLOWED` | 0.4 | B | FlClash-Smart Rust core `b6d037f7` `concord/smart/weight.rs:5`: threshold for heuristic scoring. |
 | `group::strategy::MAX_RETRY` | 5 | B | mihomo load-balance tries maxRetry = 5 (`adapter/outboundgroup/loadbalance.go:197`, `:222`); Concord 5 matches. |
 | `group::strategy::STICKY_SIZE` | 1000 | B | mihomo sticky-sessions LRU `lru.WithSize(1000)` (`adapter/outboundgroup/loadbalance.go:225`); Concord 1000 matches. |
 | `group::strategy::STICKY_TTL` | 600 s | B | mihomo sticky-sessions ttl = 10 min (`adapter/outboundgroup/loadbalance.go:221`, applied at `:224`); Concord 600 s matches. |

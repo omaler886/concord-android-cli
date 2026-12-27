@@ -68,27 +68,23 @@ pub const MESH: Tiers = tiers(&[], &["tailscale"], &[], &[]);
 pub const MESH_TAILSCALE: Tiers = tiers(&[], MESH_TAILSCALE_KEYS, &[], &[]);
 pub const GEOX: Tiers = tiers(GEOX_KEYS, &[], &[], GEOX_INERT);
 pub const PROFILE: Tiers = tiers(
-    &["store-fake-ip", "store-selected"],
+    &["store-fake-ip", "store-selected", "smart-collector-size"],
     &[],
-    &["smart-collector-size"],
+    &[],
     &[],
 );
 pub const GROUP: Tiers = tiers(
     GROUP_T0,
     &[],
-    &[
-        "routing-mark",
-        "interface-name",
-        "dialer-proxy",
-        "uselightgbm",
-        "collectdata",
-        "sample-rate",
-        "prefer-asn",
-    ],
+    &["routing-mark", "interface-name", "dialer-proxy"],
     &[],
 );
 
 pub const GROUP_T0: &[&str] = &[
+    "uselightgbm",
+    "collectdata",
+    "sample-rate",
+    "prefer-asn",
     "name",
     "type",
     "proxies",
@@ -160,6 +156,9 @@ pub const TOP_T0: &[&str] = &[
     "sniffer",
     "hosts",
     "geox-url",
+    "lgbm-auto-update",
+    "lgbm-update-interval",
+    "lgbm-url",
     "geo-auto-update",
     "geo-update-interval",
     "profile",
@@ -205,9 +204,6 @@ pub const TOP_T2: &[&str] = &[
     "external-ui-url",
     "external-doh-server",
     "global-client-fingerprint",
-    "lgbm-auto-update",
-    "lgbm-update-interval",
-    "lgbm-url",
 ];
 
 pub const DNS_T0: &[&str] = &[

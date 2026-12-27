@@ -45,6 +45,7 @@ fn session_key(spec: &SessionSpec<'_>) -> SessionKey {
         conn,
         outbound: Arc::as_ptr(&decision.leaf).cast::<()>() as usize,
         exit,
+        smart_chain: decision.smart.then(|| Arc::from(decision.chain.as_ref())),
         dst: (!multi).then(|| state.meta.dst.clone()),
     }
 }
@@ -70,6 +71,14 @@ pub(super) async fn session_for(
     inner: &Arc<Inner>,
     runtime: &Arc<Runtime>,
     spec: &SessionSpec<'_>,
+) -> io::Result<(Arc<Session>, UdpTarget)> {
+    session_attempt(inner, runtime, spec, &mut None).await
+}
+pub(super) async fn session_attempt(
+    inner: &Arc<Inner>,
+    runtime: &Arc<Runtime>,
+    spec: &SessionSpec<'_>,
+    dialed: &mut Option<Duration>,
 ) -> io::Result<(Arc<Session>, UdpTarget)> {
     let keyed = Keyed::of(spec);
     let key = keyed.key();
@@ -99,13 +108,24 @@ pub(super) async fn session_for(
         Ok(session) => session,
         Err(AssociateError::PreDial(err)) => return Err(err),
         Err(AssociateError::Dial(err)) => {
+            if spec.decision.smart && concord_group::Outbounds::smart_retryable(&err) {
+                *dialed = Some(associating.elapsed());
+            }
             associating.failed(inner, &runtime.outbounds, spec.decision, &err);
             list_failed(inner, spec, &err);
             return Err(err);
         }
     };
     let wire = PendingWire::new(associated);
-    let session = create(inner, keyed, wire).ok_or_else(aborted)?;
+    let session = create(
+        inner,
+        runtime,
+        keyed,
+        wire,
+        associating.epoch(),
+        associating.elapsed(),
+    )
+    .ok_or_else(aborted)?;
     start_receiving(inner, &session);
     #[cfg(test)]
     if let Some(hook) = lock(&inner.nat.before_plain_publish).take() {
@@ -167,7 +187,14 @@ impl Drop for PendingWire {
     }
 }
 
-fn create(inner: &Arc<Inner>, keyed: Keyed<'_>, mut wire: PendingWire) -> Option<Arc<Session>> {
+fn create(
+    inner: &Arc<Inner>,
+    runtime: &Runtime,
+    keyed: Keyed<'_>,
+    mut wire: PendingWire,
+    epoch: Option<u64>,
+    elapsed: std::time::Duration,
+) -> Option<Arc<Session>> {
     let Keyed { spec, key } = keyed;
     let (state, decision, reply) = (spec.state, spec.decision, spec.reply);
     let leaf = &decision.leaf;
@@ -179,7 +206,11 @@ fn create(inner: &Arc<Inner>, keyed: Keyed<'_>, mut wire: PendingWire) -> Option
         let record = Arc::get_mut(&mut record).expect("a new record has one owner");
         record.cancel = scope.0.child_token();
     }
-    let registration = inner.table.register_under(record, spec.closing)?;
+    let registration = inner
+        .table
+        .register_under(record, spec.closing)?
+        .observe(&runtime.outbounds, epoch)
+        .udp_timing(elapsed);
     let reply = SessionReply::open(reply);
     let now = inner.nat.now();
     Some(Arc::new(Session {

@@ -106,6 +106,10 @@ pub struct GroupDef {
     pub hidden: bool,
     pub icon: String,
     pub tolerance: u16,
+    pub use_lightgbm: bool,
+    pub prefer_asn: bool,
+    pub collect_data: bool,
+    pub sample_rate_bits: u64,
     pub policy_priority: Vec<PriorityRule>,
     pub default_selected: String,
     pub strategy: LbStrategy,
@@ -206,14 +210,32 @@ fn parse_policy_priority(text: &str, f: &mut Fields<'_>) -> Vec<PriorityRule> {
 fn read_smart(def: &mut GroupDef, f: &mut Fields<'_>) -> Result<()> {
     def.tolerance = u16::try_from(f.u32("tolerance")?).unwrap_or(u16::MAX);
     def.policy_priority = parse_policy_priority(&f.string("policy-priority")?, f);
-    for (key, why) in [
-        ("uselightgbm", "this core does not use a LightGBM model"),
-        ("collectdata", "this core does not collect training data"),
-        ("sample-rate", "this core does not collect training data"),
-        ("prefer-asn", "this core does not key nodes by ASN"),
+    for (key, value) in [
+        ("uselightgbm", &mut def.use_lightgbm),
+        ("prefer-asn", &mut def.prefer_asn),
+        ("collectdata", &mut def.collect_data),
     ] {
-        f.ignore_switch(key, why);
+        match f.opt_bool(key) {
+            Ok(Some(parsed)) => *value = parsed,
+            Ok(None) => {}
+            Err(_) => f.note_skipped(key, "expected a boolean; using false"),
+        }
     }
+    let rate = match f.opt_string("sample-rate") {
+        Ok(Some(value)) => match value.parse::<f64>() {
+            Ok(rate) if rate > 0.0 && rate <= 1.0 => rate,
+            _ => {
+                f.note_skipped("sample-rate", "expected a number in (0, 1]; using 1");
+                1.0
+            }
+        },
+        Ok(None) => 1.0,
+        Err(_) => {
+            f.note_skipped("sample-rate", "expected a number in (0, 1]; using 1");
+            1.0
+        }
+    };
+    def.sample_rate_bits = rate.to_bits();
     Ok(())
 }
 
@@ -570,25 +592,14 @@ mod tests {
     }
 
     #[test]
-    fn smart_model_keys_warn_only_when_they_ask_for_something() {
-        let warned = |options: serde_json::Value| {
-            let mut value = json!({"name": "s", "type": "smart", "proxies": ["a"]});
-            value
-                .as_object_mut()
-                .unwrap()
-                .extend(options.as_object().unwrap().clone());
-            group(value)
-                .unwrap()
-                .ignored
-                .iter()
-                .map(|w| w.key.clone())
-                .collect::<Vec<_>>()
-        };
-        assert!(warned(json!({"uselightgbm": false, "collectdata": false})).is_empty());
-        assert_eq!(warned(json!({"uselightgbm": true})), ["uselightgbm"]);
-        assert_eq!(
-            warned(json!({"collectdata": true, "sample-rate": 0.5, "prefer-asn": true})),
-            ["collectdata", "sample-rate", "prefer-asn"]
-        );
+    fn smart_options_are_applied() {
+        let def = group(json!({
+            "name": "s", "type": "smart", "proxies": ["a"], "uselightgbm": true,
+            "prefer-asn": true, "collectdata": true, "sample-rate": 0.25
+        }))
+        .unwrap();
+        assert!(def.ignored.is_empty());
+        assert!(def.use_lightgbm && def.prefer_asn && def.collect_data);
+        assert_eq!(f64::from_bits(def.sample_rate_bits), 0.25);
     }
 }

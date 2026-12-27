@@ -219,10 +219,10 @@ fn a_key_the_core_reads_past_is_info() {
         "proxies[0]",
     );
     assert_reported(
-        "proxy-groups:\n  - {name: s, type: smart, proxies: [DIRECT], uselightgbm: true}\n",
+        "proxy-groups:\n  - {name: s, type: smart, proxies: [DIRECT], sample-rate: 2}\n",
         Level::Info,
         "not_applied",
-        "proxy-groups.s.uselightgbm",
+        "proxy-groups.s.sample-rate",
     );
 }
 

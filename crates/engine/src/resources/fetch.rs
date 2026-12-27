@@ -97,12 +97,23 @@ impl FetchHop {
         Self::from_url(url)
     }
 
-    fn follow(&self, location: &str) -> Result<Self, FetchError> {
+    fn valid_probe_url(&self) -> bool {
+        self.url.scheme() == "https"
+            && self.url.username().is_empty()
+            && self.url.password().is_none()
+    }
+
+    fn follow(&self, location: &str, probe: bool, hops: usize) -> Result<Option<Self>, FetchError> {
         let url = self
             .url
             .join(location)
             .map_err(|err| FetchError::with_source(FetchErrorKind::Other, err))?;
-        Self::from_url(url)
+        let next = Self::from_url(url)?;
+        if probe && (hops >= 3 || !next.valid_probe_url() || self.url.origin() != next.url.origin())
+        {
+            return Ok(None);
+        }
+        Ok(Some(next))
     }
 }
 
@@ -180,8 +191,44 @@ async fn pump(
     sink.flush().await.map_err(FetchError::from_io)
 }
 
+async fn probe_prefix(response: &mut Streaming, limit: u64, trace: bool) -> Vec<u8> {
+    let prefix = async {
+        let mut snippet = Vec::new();
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        while snippet.len() < limit {
+            let Ok(Some(chunk)) = response.chunk().await else {
+                break;
+            };
+            let take = (limit - snippet.len()).min(chunk.len());
+            snippet.extend_from_slice(&chunk[..take]);
+        }
+        snippet
+    };
+    if trace {
+        prefix.await
+    } else {
+        tokio::time::timeout(std::time::Duration::from_secs(1), prefix)
+            .await
+            .unwrap_or_default()
+    }
+}
+
 #[async_trait]
 impl Fetcher for TunnelFetcher {
+    async fn smart_probe(
+        &self,
+        request: FetchRequest,
+        trace: bool,
+    ) -> Result<(FetchHead, Vec<u8>), FetchError> {
+        let identity = self.identity.load_full();
+        let mut body = Vec::new();
+        let head = self
+            .fetch_as_with_skip(&identity, false)
+            .exchange(request, &mut body, Some(trace))
+            .await?;
+        Ok((head, body))
+    }
+
     async fn get_into(
         &self,
         request: FetchRequest,
@@ -204,8 +251,25 @@ impl Fetcher for FetchAs<'_> {
         request: FetchRequest,
         sink: &mut (dyn AsyncWrite + Send + Unpin),
     ) -> Result<FetchHead, FetchError> {
+        self.exchange(request, sink, None).await
+    }
+}
+
+impl FetchAs<'_> {
+    async fn exchange(
+        &self,
+        request: FetchRequest,
+        sink: &mut (dyn AsyncWrite + Send + Unpin),
+        probe: Option<bool>,
+    ) -> Result<FetchHead, FetchError> {
         let deadline = Instant::now() + request.timeout;
         let mut hop = FetchHop::parse(&request.url)?;
+        if probe.is_some() && !hop.valid_probe_url() {
+            return Err(FetchError::new(
+                FetchErrorKind::Other,
+                "invalid Smart probe URL",
+            ));
+        }
         let (mut headers, encoding) = request_headers(&request.headers, &self.identity.user_agent);
         if let Some(authorization) = basic_authorization(&hop.url) {
             headers.retain(|(name, _)| !name.eq_ignore_ascii_case(AUTHORIZATION));
@@ -217,6 +281,12 @@ impl Fetcher for FetchAs<'_> {
             alpn: Vec::new(),
         };
         let mut hops = Vec::new();
+        // A probe caps the prefix it reads, not the advertised size of the resource.
+        let limit = if probe.is_some() {
+            u64::MAX
+        } else {
+            request.limit
+        };
         let exchange = async {
             for _ in 0..MAX_REDIRECTS {
                 let stream = self
@@ -230,7 +300,7 @@ impl Fetcher for FetchAs<'_> {
                         .await
                         .map_err(http_error)?;
                 let mut response = connection
-                    .open(http::Method::GET, &headers, Bytes::new(), request.limit)
+                    .open(http::Method::GET, &headers, Bytes::new(), limit)
                     .await
                     .map_err(http_error)?;
                 hops.push(format!("{} {}", response.status, hop.target.host));
@@ -239,8 +309,8 @@ impl Fetcher for FetchAs<'_> {
                         .headers
                         .get(http::header::LOCATION)
                         .and_then(|value| value.to_str().ok())
+                    && let Some(next) = hop.follow(location, probe.is_some(), hops.len())?
                 {
-                    let next = hop.follow(location)?;
                     strip_cross_origin(&mut headers, &hop.target.origin(), &next.target.origin());
                     hop = next;
                     let mut names = headers.iter().map(|(name, _)| name);
@@ -271,7 +341,12 @@ impl Fetcher for FetchAs<'_> {
                         })
                         .collect(),
                 };
-                if head.is_success() {
+                if let Some(trace) = probe {
+                    let snippet = probe_prefix(&mut response, request.limit, trace).await;
+                    sink.write_all(&snippet)
+                        .await
+                        .map_err(FetchError::from_io)?;
+                } else if head.is_success() {
                     pump(&mut response, gunzip, sink).await?;
                 } else if head.status != http::StatusCode::NOT_MODIFIED.as_u16() {
                     tracing::warn!("fetch answered {}", hops.join(" -> "));
@@ -333,4 +408,24 @@ pub(crate) async fn download_spilled_ok(
         return Err(ResourceError::Status(head.status));
     }
     Ok(spilled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn smart_probe_redirects_stay_on_the_original_https_authority() {
+        let hop = FetchHop::parse("https://example.org/robots.txt").unwrap();
+        assert!(hop.follow("/index", true, 1).unwrap().is_some());
+        assert!(hop.follow("/index", true, 3).unwrap().is_none());
+        for target in [
+            "//other.org/",
+            "https://127.0.0.1/",
+            "https://example.org:8443/",
+            "http://example.org/",
+        ] {
+            assert!(hop.follow(target, true, 1).unwrap().is_none());
+            assert!(hop.follow(target, false, 3).unwrap().is_some());
+        }
+    }
 }

@@ -92,7 +92,7 @@ pub use addr::{Address, Host, IpVersion, Network, ip4p_target};
 pub use clock::ClockOffset;
 pub use meta::{
     DnsMode, FlowKey, FlowMeta, HttpFacts, InboundInfo, InboundKind, ProcessInfo, RouteState,
-    Special, UdpFlow, next_conn,
+    SmartDestination, Special, UdpFlow, next_conn,
 };
 pub use options::{CoreOptions, DEFAULT_TEST_URL, FindProcessMode, LogLevel, TestUrl, TunnelMode};
 #[cfg(any(test, feature = "testing"))]

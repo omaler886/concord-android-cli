@@ -244,6 +244,7 @@ impl ListenCtx {
             user_agent: None,
             special: self.special.clone(),
             tcp_carried: false,
+            smart_destination: None,
         }
     }
 

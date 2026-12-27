@@ -5,7 +5,14 @@
 | `tunnel::route::DNS_TIMEOUT` | 5 s | B | mihomo DefaultDNSTimeout = time.Second * 5 (`component/resolver/resolver.go:38`), the default DNS request timeout; same value. |
 | `tunnel::runtime::OWNER_CACHE_CAPACITY` | 256 | B | sing-box caches process lookups in a 256-entry LRU keyed by network, source and destination, misses included (`route/router.go:203`, `route/process_cache.go:13-36`); same size, same key. |
 | `tunnel::runtime::OWNER_LIFETIME` | 200 ms | B | sing-box gives a process-cache entry a 200 ms lifetime (`route/router.go:204`); same value. |
-| `tunnel::smart::MAX_ATTEMPTS` | 5 | B | Analogue: vernesong/mihomo Alpha `6a80483` bounds smart-group dial rounds at `maxRetries = 5` (`adapter/outboundgroup/smart.go:56`, loop at `:259`, running three single-node attempts then two parallel batches); Concord tries members sequentially up to 5 attempts within `DIAL_TIMEOUT` (5 s), which also matches the most `RTO_FLOOR` (1 s) attempts that fit in one dial. |
+| `tunnel::route::ASN_DNS_TIMEOUT` | 1 s | B | FlClash-Smart Rust core `b6d037f7` `crates/tunnel/src/route.rs:27` (after `concord/integration.patch:5937`): optional destination ASN lookup budget. |
+| `tunnel::smart::TLS_PATIENCE` | 4000 | B | FlClash-Smart Rust core `b6d037f7` `crates/tunnel/src/smart.rs:23` (after `concord/integration.patch:6118`): milliseconds to wait for a TLS reply. |
+| `tunnel::smart::HTTP_PATIENCE` | 8000 | B | FlClash-Smart Rust core `b6d037f7` `crates/tunnel/src/smart.rs:24` (after `concord/integration.patch:6119`): HTTP response patience in milliseconds, including server work. |
+| `tunnel::smart::DNS_PATIENCE` | 2000 | B | FlClash-Smart Rust core `b6d037f7` `crates/tunnel/src/smart.rs:26` (after `concord/integration.patch:6121`): DNS reply patience in milliseconds. |
+| `tunnel::smart::LATER_WIDTH` | 2 | B | FlClash-Smart Rust core `b6d037f7` `crates/tunnel/src/smart.rs:27` (after `concord/integration.patch:6122`): narrowed retry width after a failed batch. |
+| `tunnel::smart::FAIR_DIAL` | 1 s | B | FlClash-Smart Rust core `b6d037f7` `crates/tunnel/src/smart.rs:30` (after `concord/integration.patch:6125`): minimum fair share of the dial deadline. |
+| `tunnel::udp::affinity::UNPROVEN` | `ASSOCIATE_TIMEOUT` | B | FlClash-Smart Rust core `b6d037f7` `crates/tunnel/src/udp/affinity.rs:14` (after `concord/integration.patch:7228`): retain an unproven exit for one association timeout. |
+| `tunnel::udp::affinity::WATCHED` | 32 | B | FlClash-Smart Rust core `b6d037f7` `crates/tunnel/src/udp/affinity.rs:16` (after `concord/integration.patch:7230`): per-socket peer tracking budget for exit changes. |
 | `tunnel::sniff::dispatcher::FIRST_BYTE_WAIT` | 1 s | B | mihomo gives the first sniff byte its own 1 s deadline (`component/sniffer/dispatcher.go:229`); same value. |
 | `tunnel::sniff::dispatcher::MAX_SNIFF_BUFFER` | 65536 | B | mihomo maxSniffBufferSize = 64 * 1024 (`component/sniffer/dispatcher.go:30`); same value. |
 | `tunnel::sniff::dispatcher::READ_CHUNK` | 4096 | B | mihomo sniffs through a bufio.Reader (`common/net/bufconn.go:22`), whose defaultBufSize = 4096 (Go `bufio/bufio.go:19`); same read size. |

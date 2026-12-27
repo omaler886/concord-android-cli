@@ -3717,6 +3717,61 @@ async fn a_rules_route_carries_its_chain_whether_or_not_it_counts() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn shared_udp_sessions_keep_nested_smart_feedback_on_the_opening_chain() {
+    let (tunnel, inner) = inner();
+    let runtime = test_runtime_with_profile(
+        &tunnel,
+        &inner,
+        GateOutbound::direct(false),
+        Dispatcher::new(DispatcherConfig::default()),
+        profile_of(
+            "proxy-groups:
+  - {name: inside, type: smart, proxies: [DIRECT]}
+  - {name: left, type: smart, proxies: [inside]}
+  - {name: right, type: smart, proxies: [inside]}
+  - {name: plain, type: select, proxies: [DIRECT]}
+rules: ['DST-PORT,443,left', 'DST-PORT,444,right', 'DST-PORT,445,left', 'DST-PORT,446,plain', 'MATCH,DIRECT']",
+        ),
+    );
+    let live = LiveOptions {
+        mode: TunnelMode::Rule,
+        ..Default::default()
+    };
+    let (_, reply, _, _, closing) = plain_spec_parts(&inner);
+    let key = async |port| {
+        let dst = Address::new("192.0.2.1", port);
+        let mut state = udp_state(dst.clone());
+        let decision = crate::tcp::route_traced(&runtime, &mut state, &live)
+            .await
+            .unwrap();
+        assert_eq!(decision.smart, matches!(port, 443..=445), "port {port}");
+        Keyed::of(&SessionSpec {
+            scope: None,
+            state: &state,
+            conn: 1,
+            decision: &decision,
+            live: &live,
+            reply: &reply,
+            target: socket_of(&dst).into(),
+            via: Via::Leaf,
+            deadline: far_off(),
+            closing: &closing,
+        })
+        .key()
+        .clone()
+    };
+    let left = key(443).await;
+    let right = key(444).await;
+    let plain = key(446).await;
+    assert_eq!(left.outbound, right.outbound);
+    assert_eq!(left.outbound, plain.outbound);
+    assert_ne!(left, right);
+    assert_ne!(left, plain);
+    assert_eq!(left, key(445).await);
+    assert_eq!(plain, key(447).await);
+}
+
 #[tokio::test]
 async fn sessions_through_two_live_outbounds_have_different_keys() {
     let (_tunnel, inner) = inner();
@@ -4412,4 +4467,187 @@ async fn the_cores_own_udp_that_a_member_refuses_has_its_group_tested() {
     timeout(Duration::from_secs(5), member.tested.notified())
         .await
         .expect("the group was not tested");
+}
+
+#[tokio::test(start_paused = true)]
+async fn smart_socket_respects_nested_selection_and_network_changes() {
+    let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
+    let tunnel =
+        Tunnel::with_udp_flows(table, LoopbackGuard::new(false), crate::test_tasks(), None);
+    let inner = tunnel.inner();
+    let runtime = test_runtime_with_profile(
+        &tunnel,
+        inner,
+        GateOutbound::direct(false),
+        Dispatcher::new(DispatcherConfig::default()),
+        profile_of(
+            "proxy-groups:
+  - {name: backup, type: select, proxies: [DIRECT]}
+  - {name: nested, type: select, proxies: [DIRECT, backup]}
+  - {name: s, type: smart, proxies: [nested, backup], url: 'http://probe.test/'}
+rules: ['MATCH,s']",
+        ),
+    );
+    tunnel.set_live(Default::default());
+    let out = &runtime.outbounds;
+    let mut state = udp_state(Address::new("192.0.2.1", 443));
+    let mut first = crate::tcp::route_traced(&runtime, &mut state, &runtime.live())
+        .await
+        .unwrap();
+    let mut id = FlowId {
+        src: source(),
+        conn: 0,
+        dst: state.meta.dst.clone(),
+    };
+    assert!(first.smart);
+    inner.nat.keep_exit(out, &id, &mut first, &state.meta);
+    assert_eq!(inner.nat.affinity.len(), 1);
+    assert!(out.select("nested", "backup").await.unwrap());
+    id.dst = Address::new("192.0.2.2", 443);
+    let mut other = udp_state(id.dst.clone());
+    let mut second = crate::tcp::route_traced(&runtime, &mut other, &runtime.live())
+        .await
+        .unwrap();
+    let selected = second.chain.clone();
+    assert_ne!(selected, first.chain);
+    inner.nat.keep_exit(out, &id, &mut second, &other.meta);
+    assert_eq!(second.chain, selected);
+    // Use the manual choice to obtain a second valid route, then let the
+    // automatic policy choose between that route and the socket's exit.
+    out.select("s", "backup").await.unwrap();
+    id.dst = Address::new("192.0.2.3", 443);
+    let mut next = udp_state(id.dst.clone());
+    let mut alternative = crate::tcp::route_traced(&runtime, &mut next, &runtime.live())
+        .await
+        .unwrap();
+    let manual = alternative.chain.clone();
+    assert_ne!(manual, selected);
+    inner.nat.keep_exit(out, &id, &mut alternative, &next.meta);
+    assert_eq!(alternative.chain, manual);
+    out.select("s", "").await.unwrap();
+    let mut automatic = alternative.clone();
+    inner.nat.keep_exit(out, &id, &mut automatic, &next.meta);
+    assert_eq!(automatic.chain, selected);
+    out.network_changed();
+    inner.nat.keep_exit(out, &id, &mut alternative, &next.meta);
+    assert_eq!(alternative.chain, manual);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_smart_socket_leaves_an_exit_only_once_it_is_down_and_silent() {
+    let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
+    let tunnel =
+        Tunnel::with_udp_flows(table, LoopbackGuard::new(false), crate::test_tasks(), None);
+    let inner = tunnel.inner();
+    let runtime = test_runtime_with_profile(
+        &tunnel,
+        inner,
+        GateOutbound::direct(false),
+        Dispatcher::new(DispatcherConfig::default()),
+        profile_of(
+            "proxy-groups:
+  - {name: one, type: select, proxies: [DIRECT]}
+  - {name: two, type: select, proxies: [DIRECT]}
+  - {name: s, type: smart, proxies: [one, two], url: 'http://probe.test/'}
+rules: ['MATCH,s']",
+        ),
+    );
+    tunnel.set_live(Default::default());
+    let out = &runtime.outbounds;
+    let mut decisions = Vec::new();
+    for name in ["one", "two"] {
+        out.select("s", name).await.unwrap();
+        let mut state = udp_state(Address::new("192.0.2.1", 443));
+        let decision = crate::tcp::route_traced(&runtime, &mut state, &runtime.live()).await;
+        decisions.push(decision.unwrap());
+    }
+    out.select("s", "").await.unwrap();
+    let [one, two] = &decisions[..] else {
+        unreachable!()
+    };
+    assert_ne!(one.chain, two.chain);
+    let state = udp_state(Address::new("192.0.2.2", 443));
+    let id = FlowId {
+        src: source(),
+        conn: 0,
+        dst: state.meta.dst.clone(),
+    };
+    let record = |down: u64| {
+        let remote: BoxStream = Box::new(tokio::io::duplex(1).0);
+        let made = crate::tcp::record_of(&state, one, &remote);
+        made.download.store(down, Ordering::Relaxed);
+        made
+    };
+    // The exit a new flow of the socket gets that ranking would send through `two`.
+    let next = || {
+        let mut decision = two.clone();
+        inner.nat.keep_exit(out, &id, &mut decision, &state.meta);
+        decision.chain
+    };
+    let observe = || {
+        for mut held in inner.nat.affinity.iter_mut() {
+            held.observe();
+        }
+    };
+    let wait = tokio::time::advance;
+    let down = |decision: &Decision| {
+        for _ in 0..8 {
+            out.smart_dial_failed(
+                out.network_epoch(),
+                &decision.chain,
+                None,
+                &io::Error::from(io::ErrorKind::ConnectionRefused),
+                Duration::from_millis(1),
+                true,
+            );
+        }
+    };
+    let first = record(100);
+    let second = record(100);
+    let hold = || {
+        inner.nat.affinity.clear();
+        let mut own = one.clone();
+        inner.nat.keep_exit(out, &id, &mut own, &state.meta);
+        for mut held in inner.nat.affinity.iter_mut() {
+            held.hold(&first, &[&second]);
+        }
+        observe();
+    };
+    let send = |record: &concord_common::ConnRecord| {
+        record.upload.fetch_add(10, Ordering::Relaxed);
+        observe();
+    };
+
+    // Silence alone, as from a peer that left.
+    hold();
+    send(&first);
+    wait(Duration::from_secs(30)).await;
+    assert_eq!(next(), one.chain);
+
+    // Down by its group's account, yet idle, then still answering through another session.
+    down(one);
+    assert!(out.smart_exit_down(&one.chain) && !out.smart_exit_down(&two.chain));
+    hold();
+    wait(Duration::from_secs(3)).await;
+    assert_eq!(next(), one.chain);
+    send(&first);
+    wait(Duration::from_secs(4)).await;
+    second.download.fetch_add(10, Ordering::Relaxed);
+    observe();
+    wait(Duration::from_secs(4)).await;
+    assert_eq!(next(), one.chain);
+
+    // Both.
+    send(&first);
+    wait(Duration::from_secs(4)).await;
+    assert_eq!(next(), one.chain);
+    wait(Duration::from_secs(1)).await;
+    assert_eq!(next(), two.chain);
+
+    // Nowhere better to go.
+    hold();
+    send(&first);
+    wait(Duration::from_secs(6)).await;
+    down(two);
+    assert_eq!(next(), one.chain);
 }

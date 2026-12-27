@@ -35,7 +35,7 @@ use crate::engine::Resources;
 use crate::error::{Failure, GeoUpdateError, RuleLoadError};
 use crate::fake_ip_store::FakeIpStore;
 use crate::ops::on_parse_stack;
-use crate::resources::{Identity, RuleProviders, TunnelFetcher};
+use crate::resources::{Identity, RuleProviders};
 use crate::route::RouteCounters;
 use crate::trust::TrustCache;
 use crate::views::{ConfigWarnings, log_warnings};
@@ -511,7 +511,7 @@ pub(crate) async fn build(
     let mesh_outbound = staged_mesh.as_ref().map(|staged| staged.outbound.clone());
     let (profile, outbounds) = build_outbounds(
         env,
-        resources.fetcher().clone(),
+        resources,
         home,
         profile,
         selections.clone(),
@@ -679,7 +679,7 @@ async fn build_dns(
 )]
 async fn build_outbounds(
     env: &BuildEnv,
-    fetcher: Arc<TunnelFetcher>,
+    resources: &Resources,
     home: &Arc<HomeDir>,
     mut profile: Profile,
     selections: Arc<SelectionStore>,
@@ -702,7 +702,7 @@ async fn build_outbounds(
     let deps = GroupDeps {
         selections,
         env: env_factory,
-        fetcher,
+        fetcher: resources.fetcher().clone(),
         events: env.events.clone(),
         route: env.route.clone(),
         options: env.options.clone(),
@@ -717,8 +717,22 @@ async fn build_outbounds(
         extra_builtins,
         etag_support: profile.general.etag_support,
     };
+    let geo = resources.geo().store.clone();
     tokio::task::spawn_blocking(move || {
         let outbounds = Outbounds::build(&mut profile, deps)?;
+        if outbounds.smart_learning() {
+            // Smart can run without either database; only open local files here.
+            let _ = geo.ensure(GeoFile::Asn);
+            let _ = geo.ensure(GeoFile::Mmdb);
+            outbounds.set_smart_geo(Arc::new(move |ip| {
+                let asn = geo
+                    .asn(ip)
+                    .map(|v| format!("{} {}", v.asn, v.org))
+                    .unwrap_or_default();
+                let country = geo.country_codes(ip).into_iter().next().unwrap_or_default();
+                (asn, country)
+            }));
+        }
         Ok((profile, outbounds))
     })
     .await

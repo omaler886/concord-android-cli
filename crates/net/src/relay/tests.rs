@@ -18,6 +18,10 @@ impl Fault {
 struct Counters {
     up: AtomicU64,
     down: AtomicU64,
+    first_errors: AtomicU64,
+    first_closed: AtomicU64,
+    /// Uploaded bytes when the first stream closed, once per call.
+    first_eof: std::sync::Mutex<Vec<u64>>,
 }
 
 impl Meter for Counters {
@@ -27,6 +31,19 @@ impl Meter for Counters {
 
     fn on_download(&self, bytes: u64) {
         self.down.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn on_first_error(&self) {
+        self.first_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn on_first_closed(&self) {
+        self.first_closed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn on_first_eof(&self) {
+        let up = self.up.load(Ordering::Relaxed);
+        lock(&self.first_eof).push(up);
     }
 }
 
@@ -1896,4 +1913,225 @@ async fn peeked_stream_reclassifies_within_one_half_poll_for_direct_and_tcp() {
     assert_eq!(counted.get(), expected.len() as u64);
     #[cfg(any(target_os = "linux", target_os = "android"))]
     assert!(matches!(half.bulk, Bulk::Pipe(_)));
+}
+
+/// A stack stream whose connection, or the socket it was given, was reset.
+struct ResetStack {
+    attaches: bool,
+    stack_failed: bool,
+    /// Not reset after all: only the stack's connection, or else the socket, has closed.
+    half_closed: Option<bool>,
+}
+
+impl concord_common::Attached for ResetStack {
+    fn moved(&self) -> (u64, u64) {
+        (0, 0)
+    }
+
+    fn half_closed(&self, stack: bool) -> bool {
+        self.half_closed == Some(stack)
+    }
+
+    fn poll_done(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.half_closed.is_some() {
+            return Poll::Pending;
+        }
+        Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+    }
+
+    fn stack_failed(&self) -> bool {
+        self.stack_failed
+    }
+
+    fn socket_failed(&self) -> bool {
+        !self.stack_failed
+    }
+}
+
+impl concord_common::DirectIo for ResetStack {
+    fn poll_send_to(
+        &mut self,
+        _: &mut Context<'_>,
+        _: &tokio::net::TcpStream,
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+    }
+
+    fn poll_recv_from(
+        &mut self,
+        _: &mut Context<'_>,
+        _: &tokio::net::TcpStream,
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+    }
+
+    fn attach_owned(
+        &mut self,
+        socket: &mut Option<concord_common::OwnedTcp>,
+    ) -> Option<Box<dyn concord_common::Attached>> {
+        if !self.attaches {
+            return None;
+        }
+        socket.take()?;
+        Some(Box::new(ResetStack { ..*self }))
+    }
+
+    fn stack_failed(&self) -> bool {
+        self.stack_failed
+    }
+
+    fn socket_failed(&self, _: &io::Error) -> bool {
+        !self.stack_failed
+    }
+}
+
+impl AsyncRead for ResetStack {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Pending
+    }
+}
+
+impl AsyncWrite for ResetStack {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+        Poll::Pending
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Stream for ResetStack {
+    fn direct(&mut self) -> Option<&mut dyn concord_common::DirectIo> {
+        Some(self)
+    }
+}
+
+#[tokio::test]
+async fn a_stack_says_whether_its_own_connection_failed() {
+    for attaches in [true, false] {
+        for stack_failed in [true, false] {
+            for stack_first in [true, false] {
+                let (near, _far) = crate::test_support::loopback_pair().await;
+                let stack: BoxStream = Box::new(ResetStack {
+                    attaches,
+                    stack_failed,
+                    half_closed: None,
+                });
+                let (a, b): (BoxStream, BoxStream) = if stack_first {
+                    (stack, Box::new(near))
+                } else {
+                    (Box::new(near), stack)
+                };
+                let meter = Counters::default();
+                let outcome = relay(a, b, &meter, &CancellationToken::new()).await;
+                // Only who gets the blame may change, never how the relay ends.
+                assert!(
+                    matches!(outcome.end, RelayEnd::Error(_)),
+                    "{:?}",
+                    outcome.end
+                );
+                assert_eq!(
+                    meter.first_errors.load(Ordering::Relaxed),
+                    u64::from(stack_first == stack_failed),
+                    "attaches {attaches}, stack_failed {stack_failed}, stack_first {stack_first}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_reset_after_the_first_stream_closed_is_told_apart() {
+    for closes in [true, false] {
+        let (client, mut client_far) = pair(1024);
+        let (remote, mut remote_far) = crate::test_support::loopback_pair().await;
+        let meter = Counters::default();
+        let cancel = CancellationToken::new();
+        let peers = async {
+            if closes {
+                client_far.shutdown().await.unwrap();
+                assert_eq!(remote_far.read(&mut [0; 1]).await.unwrap(), 0);
+            }
+            remote_far.set_zero_linger().unwrap();
+            drop(remote_far);
+            client_far
+        };
+        let (outcome, _client_far) =
+            tokio::join!(relay(client, Box::new(remote), &meter, &cancel), peers);
+        assert!(!matches!(outcome.end, RelayEnd::Eof));
+        assert_eq!(
+            meter.first_closed.load(Ordering::Relaxed),
+            u64::from(closes)
+        );
+        assert_eq!(meter.first_errors.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_stream_closing_is_told_once_while_the_second_stays_open() {
+    for first_closes in [true, false] {
+        let (a, mut a_far) = pair(64);
+        let (b, mut b_far) = pair(64);
+        let meter = Counters::default();
+        let cancel = CancellationToken::new();
+        let traffic = async {
+            a_far.write_all(b"hello").await.unwrap();
+            if first_closes {
+                a_far.shutdown().await.unwrap();
+            }
+            b_far.read_exact(&mut [0; 5]).await.unwrap();
+            if !first_closes {
+                b_far.shutdown().await.unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            assert_eq!(lock(&meter.first_eof).len(), usize::from(first_closes));
+            if first_closes {
+                b_far.write_all(b"late").await.unwrap();
+                a_far.read_exact(&mut [0; 4]).await.unwrap();
+            }
+            cancel.cancel();
+        };
+        let (outcome, ()) = tokio::join!(relay(a, b, &meter, &cancel), traffic);
+        assert!(matches!(outcome.end, RelayEnd::Cancelled));
+        let told: &[u64] = if first_closes { &[5] } else { &[] };
+        assert_eq!(*lock(&meter.first_eof), told);
+    }
+}
+
+#[tokio::test]
+async fn an_attached_relay_tells_that_its_first_stream_closed() {
+    for stack_closed in [true, false] {
+        for stack_first in [true, false] {
+            let (near, _far) = crate::test_support::loopback_pair().await;
+            let stack: BoxStream = Box::new(ResetStack {
+                attaches: true,
+                stack_failed: false,
+                half_closed: Some(stack_closed),
+            });
+            let (a, b): (BoxStream, BoxStream) = if stack_first {
+                (stack, Box::new(near))
+            } else {
+                (Box::new(near), stack)
+            };
+            let meter = Counters::default();
+            let cancel = CancellationToken::new();
+            let stop = async {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                cancel.cancel();
+            };
+            let (outcome, ()) = tokio::join!(relay(a, b, &meter, &cancel), stop);
+            assert!(matches!(outcome.end, RelayEnd::Cancelled));
+            let told = lock(&meter.first_eof).len();
+            assert_eq!(told, usize::from(stack_first == stack_closed));
+        }
+    }
 }

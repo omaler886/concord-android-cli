@@ -478,4 +478,14 @@ impl DirectIo for NetStream {
             shared: Arc::clone(shared),
         }))
     }
+
+    fn stack_failed(&self) -> bool {
+        self.shared().lock().error.is_some()
+    }
+
+    fn socket_failed(&self, err: &io::Error) -> bool {
+        // Both direct operations synthesize stack errors from ErrorKind. Only the
+        // bare socket can return an OS error, even if the stack fails just afterwards.
+        err.raw_os_error().is_some()
+    }
 }

@@ -362,7 +362,7 @@ async fn a_pinned_smart_group_does_not_redial() {
 }
 
 #[test]
-fn only_node_level_failures_are_worth_a_redial() {
+fn retry_target_refusals_but_respect_policy_and_local_resource_errors() {
     assert!(Outbounds::smart_retryable(&timed_out()));
     assert!(Outbounds::smart_retryable(&io::Error::from(
         io::ErrorKind::ConnectionRefused
@@ -370,7 +370,7 @@ fn only_node_level_failures_are_worth_a_redial() {
     assert!(Outbounds::smart_retryable(&io::Error::from(
         io::ErrorKind::ConnectionReset
     )));
-    assert!(!Outbounds::smart_retryable(&target_refused()));
+    assert!(Outbounds::smart_retryable(&target_refused()));
     assert!(!Outbounds::smart_retryable(&io::Error::from(
         CoreError::UdpUnsupported("a".into())
     )));

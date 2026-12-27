@@ -31,6 +31,9 @@
       "sniffer",
       "hosts",
       "geox-url",
+      "lgbm-auto-update",
+      "lgbm-update-interval",
+      "lgbm-url",
       "geo-auto-update",
       "geo-update-interval",
       "profile",
@@ -73,10 +76,7 @@
       "external-controller-routing-mark",
       "external-ui-url",
       "external-doh-server",
-      "global-client-fingerprint",
-      "lgbm-auto-update",
-      "lgbm-update-interval",
-      "lgbm-url"
+      "global-client-fingerprint"
     ],
     "inert": [
       "geodata-mode",
@@ -445,12 +445,11 @@
   "profile": {
     "t0": [
       "store-fake-ip",
-      "store-selected"
-    ],
-    "t1": [],
-    "t2": [
+      "store-selected",
       "smart-collector-size"
     ],
+    "t1": [],
+    "t2": [],
     "inert": [],
     "defaults": {
       "store-selected": true,
@@ -557,6 +556,10 @@
   ],
   "proxy-groups": {
     "t0": [
+      "uselightgbm",
+      "collectdata",
+      "sample-rate",
+      "prefer-asn",
       "name",
       "type",
       "proxies",
@@ -588,11 +591,7 @@
     "t2": [
       "routing-mark",
       "interface-name",
-      "dialer-proxy",
-      "uselightgbm",
-      "collectdata",
-      "sample-rate",
-      "prefer-asn"
+      "dialer-proxy"
     ],
     "inert": [],
     "defaults": {}

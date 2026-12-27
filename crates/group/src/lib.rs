@@ -42,11 +42,13 @@ pub use group::{Emptiness, Group, Members, Pick, Policy, Touch};
 pub use health::{DelayRecord, HealthSnapshot, NodeHealth, Outcome, StatusRanges, UrlHealth};
 pub use node::{Ghost, Item, Leaf, Node};
 pub use outbounds::{
-    Outbounds, Prepared, Resolved, Route, SelectError, Staged, load_balancer_exit, node_exit,
+    Outbounds, Prepared, Resolved, Route, SelectError, SmartRetries, Staged, load_balancer_exit,
+    node_exit,
 };
 pub use provider::{Claim, ProviderNodes, ProxyProvider, SubscriptionInfo, VehicleType};
 pub use public_suffix::registrable_domain;
 pub use selection::SelectionStore;
+pub use smart::metrics::{Measured as SmartMeasured, Metrics as SmartMetrics};
 pub use smart::{FlowEnd, SmartFlow};
 pub use strategy::Strategy;
 pub use urltest::{DelayTarget, DelayTest};

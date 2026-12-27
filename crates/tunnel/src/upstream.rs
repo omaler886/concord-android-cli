@@ -121,7 +121,11 @@ impl RoutePlan for Plan {
                 return Err(all_closed());
             }
             let conn = ConnTag::of(&record);
-            let registration = inner.table.prepare(record, 0);
+            let registration = inner
+                .table
+                .prepare(record, 0)
+                .observe(&runtime.outbounds, flow.smart_epoch)
+                .tcp_counters(&remote, flow.smart_dial_ms);
             let held = Held {
                 table: inner.table.clone(),
                 tracked: registration.tracked().clone(),
@@ -140,6 +144,9 @@ impl RoutePlan for Plan {
         let Some(registration) = inner.table.register_under(record, &closing) else {
             return Err(all_closed());
         };
+        let registration = registration
+            .observe(&runtime.outbounds, flow.smart_epoch)
+            .tcp_counters(&remote, flow.smart_dial_ms);
         Ok(Upstream {
             stream: Box::new(Metered::new(remote, registration)),
             conn: Some(conn),

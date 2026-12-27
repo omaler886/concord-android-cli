@@ -23,6 +23,8 @@ use crate::flow::FlowState;
 use crate::runtime::{LiveOptions, Runtime};
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+/// The ASN lookup only refines the learning key, so it may not hold a flow for long.
+const ASN_DNS_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// A script's own requests go out as the core's, which are not asked, so no rule script
 /// waits on a run of itself.
@@ -66,6 +68,7 @@ fn rule_request(flow: &FlowState, state: &RouteState) -> RuleScriptRequest {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct MatchedRule {
     pub type_name: Arc<str>,
     pub payload: Arc<str>,
@@ -73,6 +76,7 @@ pub(crate) struct MatchedRule {
 }
 
 /// What the joined network took the flow for.
+#[derive(Clone)]
 pub(crate) enum MeshClaim {
     /// The address routing fixed for the dial, which the connection is reported with.
     Addr(IpAddr),
@@ -80,6 +84,7 @@ pub(crate) enum MeshClaim {
     Name(Arc<str>, Option<NameAnswer>),
 }
 
+#[derive(Clone)]
 pub(crate) struct Decision {
     pub target: String,
     pub leaf: Arc<dyn Outbound>,
@@ -174,6 +179,7 @@ impl Decision {
         self.chain = route.chain;
         self.provider_chain = route.provider_chain;
         self.exit_group = route.exit_group;
+        self.smart = outbounds.has_smart(&self.chain);
     }
 
     /// What a later walk of the same target must give again for an outbound IP answer to
@@ -287,12 +293,26 @@ async fn decide(
     live: &LiveOptions,
     touch: Touch,
 ) -> io::Result<Decision> {
+    if runtime.outbounds.smart_learning() {
+        flow.meta.inbound.smart_destination = Some(Arc::new(concord_common::SmartDestination {
+            ip: flow.dst_ip,
+            host: flow
+                .sniff_host
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or(flow.host.as_deref())
+                .unwrap_or("")
+                .into(),
+            ..Default::default()
+        }));
+    }
     let host_key = flow.host.clone();
     let host_key = host_key.as_deref();
     if runtime.refuses(flow.meta.inbound.kind) {
         return resolve_named(runtime, flow, host_key, touch, "REJECT");
     }
     if let Some(name) = flow.special_proxy.clone() {
+        smart_target(runtime, flow, &name).await;
         return resolve_named(runtime, flow, host_key, touch, &name);
     }
 
@@ -334,7 +354,10 @@ async fn decide(
 
     let mut decision = match live.mode {
         TunnelMode::Direct => resolve_named(runtime, flow, host_key, touch, "DIRECT"),
-        TunnelMode::Global => resolve_named(runtime, flow, host_key, touch, "GLOBAL"),
+        TunnelMode::Global => {
+            smart_target(runtime, flow, "GLOBAL").await;
+            resolve_named(runtime, flow, host_key, touch, "GLOBAL")
+        }
         TunnelMode::Rule => match_rules(flow, runtime, touch, host_key).await,
     }?;
     if let Some(ip) = outside {
@@ -486,6 +509,17 @@ async fn walk_rules<'a>(
     loop {
         match run.step(&flow.meta, &state, &ctx) {
             Step::Done => {
+                if let Some(ctx) = flow
+                    .meta
+                    .inbound
+                    .smart_destination
+                    .as_mut()
+                    .map(Arc::make_mut)
+                {
+                    ctx.rule = Arc::from("");
+                    ctx.payload = Arc::from("");
+                    ctx.ip = flow.dst_ip;
+                }
                 return resolve_named(runtime, flow, host_key, touch, "DIRECT");
             }
             Step::NeedIp => {
@@ -510,6 +544,18 @@ async fn walk_rules<'a>(
                 state.scripts.push((id, matched));
             }
             Step::Candidate { target, rule } => {
+                if let Some(ctx) = flow
+                    .meta
+                    .inbound
+                    .smart_destination
+                    .as_mut()
+                    .map(Arc::make_mut)
+                {
+                    ctx.rule = runtime.program.shared_type_name(rule);
+                    ctx.payload = Arc::from(runtime.program.rule_at(rule).payload);
+                    ctx.ip = flow.dst_ip;
+                }
+                smart_target(runtime, flow, target).await;
                 // A route that is taken is walked again below when the walk counts, so the
                 // chains of this one would be dropped.
                 let look = |name: &str| match touch {
@@ -606,6 +652,64 @@ fn pick_ip(ips: &LookupIps) -> Option<IpAddr> {
 
 fn every(ips: &LookupIps) -> impl Iterator<Item = IpAddr> + '_ {
     ips.v4.iter().chain(&ips.v6).copied()
+}
+
+// Only enrich selection metadata. Do not replace the address actually dialed.
+async fn smart_target(runtime: &Runtime, flow: &mut FlowState, name: &str) {
+    if let Some(ctx) = flow
+        .meta
+        .inbound
+        .smart_destination
+        .as_mut()
+        .map(Arc::make_mut)
+    {
+        ctx.ip = flow.dst_ip;
+    }
+    if flow.meta.inbound.smart_destination.is_none()
+        || !runtime.geo.has_asn()
+        || !runtime
+            .outbounds
+            .smart_asn(name, &flow.meta, flow.host.as_deref())
+    {
+        return;
+    }
+    let Some(ctx) = flow
+        .meta
+        .inbound
+        .smart_destination
+        .as_mut()
+        .map(Arc::make_mut)
+    else {
+        return;
+    };
+    ctx.rule_count = match ctx.rule.as_ref() {
+        "RuleSet" => runtime.program.provider_rule_count(&ctx.payload),
+        "GeoSite" => runtime.geo.loaded_site_count(&ctx.payload),
+        _ => 0,
+    };
+    if ctx.ip.is_some()
+        || ctx.asn_ip.is_some()
+        || ctx.host.is_empty()
+        || flow.ip_resolved
+        || flow.cached_only
+        || flow.meta.inbound.kind == concord_common::InboundKind::Inner
+        || !runtime.outbounds.smart_dns_ready()
+    {
+        return;
+    }
+    let host = ctx.host.clone();
+    let epoch = runtime.outbounds.network_epoch();
+    let lookup = runtime.dns_lookup(flow, &host, IpVersion::Dual, Initiator::Rule);
+    let (found, queries) = traced(timeout(ASN_DNS_TIMEOUT, lookup)).await;
+    flow.note_queries(queries);
+    if found.is_err() {
+        runtime.outbounds.smart_dns_stalled(epoch);
+    }
+    if let Ok(Ok(ips)) = found
+        && let Some(ctx) = flow.meta.inbound.smart_destination.as_mut()
+    {
+        Arc::make_mut(ctx).asn_ip = pick_ip(&ips);
+    }
 }
 
 async fn resolve_rule_ip(flow: &mut FlowState, runtime: &Runtime) -> io::Result<()> {

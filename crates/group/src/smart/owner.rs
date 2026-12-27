@@ -84,6 +84,8 @@ fn scores(
 pub(crate) struct CandidateView<'a> {
     members: &'a Members,
     pub(super) base_scores: Arc<[Probe]>,
+    pub(super) order: Option<Vec<usize>>,
+    pub(super) site: Option<Arc<str>>,
 }
 
 impl<'a> CandidateView<'a> {
@@ -98,11 +100,16 @@ impl<'a> CandidateView<'a> {
             })
         });
         CandidateView {
+            site: None,
+            order: None,
             members,
             base_scores,
         }
     }
 
+    pub(super) fn members(&self) -> &Members {
+        self.members
+    }
     pub fn len(&self) -> usize {
         self.members.nodes().len()
     }
@@ -203,9 +210,15 @@ impl Owner {
         host: Option<&str>,
         touch: Touch,
     ) -> usize {
-        let candidates = self.candidates(group, members);
-        let site = Outbounds::smart_site(flow, host);
         let pin = group.shared().selections.get(group.name());
+        if let Some(index) = pin.as_deref().and_then(|name| members.index_of(name)) {
+            return index;
+        }
+        let mut candidates = self.ranked(group, members, flow, host, None);
+        if let Some(winner) = self.state.demoted_winner(Stamp::now(), &candidates) {
+            candidates = self.ranked(group, members, flow, host, Some((&*winner, true)));
+        }
+        let site = candidates.site.clone();
         let touch = touch == Touch::Yes;
         let (index, actions) = self.state.pick(
             Stamp::now(),
@@ -218,6 +231,31 @@ impl Owner {
             run(group, actions);
         }
         index
+    }
+
+    pub fn ranked<'a>(
+        &self,
+        group: &Group,
+        members: &'a Arc<Members>,
+        flow: &FlowMeta,
+        host: Option<&str>,
+        retry: Option<(&str, bool)>,
+    ) -> CandidateView<'a> {
+        let mut candidates = self.candidates(group, members);
+        if let Some(learning) = group.shared().learning.get() {
+            learning.adjust(
+                group,
+                flow,
+                host,
+                &mut candidates,
+                group.shared().outbounds().as_deref(),
+                retry,
+            );
+        }
+        if candidates.site.is_none() {
+            candidates.site = Outbounds::smart_site(flow, host);
+        }
+        candidates
     }
 
     /// See `SmartState::next_change`; for the member `Group::now` shows.
@@ -242,6 +280,8 @@ impl Owner {
             && table.members_id == members_id
         {
             return CandidateView {
+                site: None,
+                order: None,
                 members,
                 base_scores: Arc::clone(&table.base_scores),
             };
@@ -267,6 +307,8 @@ impl Owner {
             });
         }
         CandidateView {
+            site: None,
+            order: None,
             members,
             base_scores,
         }
@@ -464,6 +506,8 @@ mod fixtures {
                 health.get(index)?.delays_for(url)
             });
             CandidateView {
+                site: None,
+                order: None,
                 members,
                 base_scores,
             }

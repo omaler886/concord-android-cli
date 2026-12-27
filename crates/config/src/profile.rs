@@ -66,6 +66,7 @@ pub struct Profile {
     /// of them at once cost several times the text.
     pub rules: RuleLines,
     pub sub_rules: IndexMap<String, Vec<RuleDef>>,
+    pub smart_collector_bytes: u64,
     pub store_selected: bool,
     pub store_fake_ip: bool,
     pub dialer_ip4p_convert: bool,
@@ -503,8 +504,7 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
     let tun = crate::tun::load(&raw, shapes.tun, platform, &mut report)?;
     let sniffer = shapes.sniffer.build()?;
     let (ntp, ntp_notes) = shapes.ntp.build()?;
-    let notes = [general_notes, dns_notes, ntp_notes].concat();
-    report.report_ignored("", &notes);
+    report.report_ignored("", &[general_notes, dns_notes, ntp_notes].concat());
     let geo = GeoConfig::from_map(&raw.geox_url)?;
     let hosts = parse_hosts(&raw.hosts, &mut report)?;
 
@@ -631,6 +631,7 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
         proxy_providers,
         rule_providers,
         sub_rules,
+        smart_collector_bytes: smart_collector_bytes(&raw.profile, &mut report),
         store_selected: flag(&raw.profile, "store-selected"),
         store_fake_ip: flag(&raw.profile, "store-fake-ip"),
         dialer_ip4p_convert: flag(&raw.experimental, "dialer-ip4p-convert"),
@@ -644,6 +645,23 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
         report,
     });
     Ok(host_settings::empty_in(profile))
+}
+
+fn smart_collector_bytes(map: &Map, report: &mut LoadReport) -> u64 {
+    let mut fields = Fields::new(map, "profile", false);
+    if let Some(raw) = fields.raw("smart-collector-size") {
+        if let Some(value) = crate::lenient::scalar_text(raw)
+            && let Ok(mib) = value.parse::<f64>()
+        {
+            let bytes = mib * 1_048_576.0;
+            if bytes >= 1.0 && bytes < u64::MAX as f64 {
+                return bytes as u64;
+            }
+        }
+        fields.note_skipped("smart-collector-size", "invalid size in MiB; using 100 MiB");
+        report.report_ignored("", &fields.take_ignored());
+    }
+    100 << 20
 }
 
 fn flag(map: &Map, key: &str) -> bool {

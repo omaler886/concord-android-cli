@@ -29,6 +29,7 @@ mod process;
 mod sigmask;
 #[cfg(unix)]
 mod sigpipe;
+mod smart_tcp;
 mod sockopt;
 mod sparse;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -67,7 +68,7 @@ pub use listen::{
 };
 pub use mem::{
     ProcessMemory, available_memory, disable_thp, process_memory, process_memory_footprint,
-    process_memory_reach, release_free_memory, resident_memory,
+    process_memory_reach, release_free_memory, resident_memory, smart_memory_pressure,
 };
 pub use native::NativePlatform;
 pub use netinfo::{default_interface, interface_addrs, interface_by_name};
@@ -82,6 +83,7 @@ pub use process::{Firewall, FirewallTable, runs_as_root};
 pub use sigmask::unblock_control_signals;
 #[cfg(unix)]
 pub use sigpipe::ignore_sigpipe;
+pub use smart_tcp::TcpCounters;
 pub use sockopt::{
     KEEP_ALIVE, KEEP_ALIVE_IDLE, KEEP_ALIVE_INTERVAL, SEND_TCP_VECTORED, TRY_SEND_VECTORED,
     bind_to_interface, enable_tfo, is_global_unicast, mptcp_protocol, preconnect,

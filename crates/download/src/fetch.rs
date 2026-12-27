@@ -44,6 +44,17 @@ impl FetchHead {
 /// error, and [`download_spilled`] holds the decoded body to the same limit.
 #[async_trait]
 pub trait Fetcher: Send + Sync {
+    /// Smart classifies a bounded response prefix and must see off-host redirects.
+    async fn smart_probe(
+        &self,
+        request: FetchRequest,
+        _trace: bool,
+    ) -> Result<(FetchHead, Vec<u8>), FetchError> {
+        let mut bytes = Vec::new();
+        let head = self.get_into(request, &mut bytes).await?;
+        Ok((head, bytes))
+    }
+
     /// Streams the decoded response body into `sink` as it arrives, whatever the status.
     async fn get_into(
         &self,

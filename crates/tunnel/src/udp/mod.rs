@@ -48,6 +48,7 @@ use crate::table::{Registration, Tracked};
 use crate::target::datagram_target;
 use crate::tcp::{failed_record, new_record, server_host};
 
+mod affinity;
 mod assoc;
 mod batch;
 mod idle;
@@ -97,6 +98,8 @@ struct SessionKey {
     conn: u64,
     outbound: usize,
     exit: Exit,
+    /// A shared session reports to every group/member pair on its opening chain.
+    smart_chain: Option<Arc<[Arc<str>]>>,
     /// Set only for a protocol whose session is bound to one destination.
     dst: Option<Address>,
 }
@@ -834,6 +837,7 @@ pub(crate) mod tests {
             conn: 0,
             outbound: Arc::as_ptr(leaf).cast::<()>() as usize,
             exit: Exit::Leaf,
+            smart_chain: None,
             dst: None,
         };
         let session = Arc::new(Session {

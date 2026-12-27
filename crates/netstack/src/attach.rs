@@ -129,24 +129,65 @@ pub(crate) struct Link {
     up: AtomicU64,
     down: AtomicU64,
     cancelled: AtomicBool,
-    done: Mutex<Option<Result<(), io::ErrorKind>>>,
+    done: Mutex<Option<Done>>,
+    stack_eof: AtomicBool,
+    socket_eof: AtomicBool,
     waker: AtomicWaker,
 }
 
+/// How the connection ended, and for an error which side failed.
+#[derive(Clone, Copy)]
+struct Done {
+    result: Result<(), io::ErrorKind>,
+    stack_failed: bool,
+    socket_failed: bool,
+    other_closed: bool,
+}
+
 impl Link {
-    fn close(&self, state: &mut SharedState, result: Result<(), io::ErrorKind>) {
+    /// Ends with the stack's own connection, whose error `result` is.
+    fn close(
+        &self,
+        state: &mut SharedState,
+        result: Result<(), io::ErrorKind>,
+        socket_closed: bool,
+    ) {
         let passed = std::mem::take(&mut state.passed);
         self.up.fetch_add(passed, Ordering::Relaxed);
-        self.finish(result);
+        self.settle(Done {
+            result,
+            stack_failed: result.is_err(),
+            socket_failed: false,
+            other_closed: socket_closed,
+        });
     }
 
     pub fn finish(&self, result: Result<(), io::ErrorKind>) {
-        lock(&self.done).get_or_insert(result);
+        self.settle(Done {
+            result,
+            stack_failed: false,
+            socket_failed: false,
+            other_closed: false,
+        });
+    }
+
+    fn settle(&self, done: Done) {
+        lock(&self.done).get_or_insert(done);
         self.waker.wake();
     }
 
     fn is_done(&self) -> bool {
         lock(&self.done).is_some()
+    }
+
+    /// Notes which sides have closed, and tells the relay of a new one.
+    fn note_eof(&self, stack: bool, socket: bool) {
+        for (flag, closed) in [(&self.stack_eof, stack), (&self.socket_eof, socket)] {
+            if closed && !flag.load(Ordering::Relaxed) {
+                flag.store(true, Ordering::Release);
+                self.waker.wake();
+            }
+        }
     }
 }
 
@@ -193,7 +234,7 @@ impl PendingAttachment {
     }
 
     pub fn close(&self, state: &mut SharedState, result: Result<(), io::ErrorKind>) {
-        self.link.close(state, result);
+        self.link.close(state, result, false);
     }
 
     pub fn activate(self, owner: Option<&dyn SocketOwner>) -> io::Result<Attachment> {
@@ -235,7 +276,7 @@ impl Attachment {
 
     /// Ends the attachment when its connection goes, counting bytes passed straight through.
     pub fn close(&self, state: &mut SharedState, result: Result<(), io::ErrorKind>) {
-        self.link.close(state, result);
+        self.link.close(state, result, self.read_eof);
     }
 
     /// Moves what both sides allow; true once both directions have closed or the
@@ -264,7 +305,12 @@ impl Attachment {
         wakes: &mut Wakes,
     ) -> bool {
         if let Some(kind) = state.error {
-            self.link.finish(Err(kind));
+            self.link.settle(Done {
+                result: Err(kind),
+                stack_failed: true,
+                socket_failed: false,
+                other_closed: self.read_eof,
+            });
             return true;
         }
         if let Err(err) = self
@@ -272,13 +318,19 @@ impl Attachment {
             .and_then(|()| self.download(state, pool))
         {
             tcb.abort(state, wakes, err.kind());
-            self.link.finish(Err(err.kind()));
+            self.link.settle(Done {
+                result: Err(err.kind()),
+                stack_failed: false,
+                socket_failed: true,
+                other_closed: state.recv_eof,
+            });
             return true;
         }
         if self.write_shut && self.read_eof {
             self.link.finish(Ok(()));
             return true;
         }
+        self.link.note_eof(state.recv_eof, self.read_eof);
         false
     }
 
@@ -391,11 +443,33 @@ impl Attached for Handle {
 
     fn poll_done(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.link.waker.register(cx.waker());
-        match *lock(&self.link.done) {
+        match lock(&self.link.done).map(|done| done.result) {
             Some(Ok(())) => Poll::Ready(Ok(())),
             Some(Err(kind)) => Poll::Ready(Err(io::Error::from(kind))),
             None => Poll::Pending,
         }
+    }
+
+    fn stack_failed(&self) -> bool {
+        lock(&self.link.done).is_some_and(|done| done.stack_failed)
+    }
+
+    fn socket_failed(&self) -> bool {
+        lock(&self.link.done).is_some_and(|done| done.socket_failed)
+    }
+
+    fn other_closed(&self) -> bool {
+        lock(&self.link.done).is_some_and(|done| done.other_closed)
+    }
+
+    fn half_closed(&self, stack: bool) -> bool {
+        let link = &self.link;
+        let flag = if stack {
+            &link.stack_eof
+        } else {
+            &link.socket_eof
+        };
+        flag.load(Ordering::Acquire)
     }
 }
 

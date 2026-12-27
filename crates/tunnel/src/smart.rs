@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use concord_common::{Address, BoxStream, Network, OutboundKind};
-use concord_group::{FlowEnd, Outbounds, SmartFlow};
+use concord_group::{FlowEnd, Outbounds, Resolved, SmartFlow, SmartRetries};
 use concord_net::{Direction, Meter, RelayEnd, RelayOutcome};
 use concord_platform::is_local_exhaustion;
 use tokio::time::{Instant, timeout_at};
@@ -17,9 +17,12 @@ use crate::runtime::{Inner, Runtime};
 use crate::table::Tracked;
 use crate::tcp::{DIAL_TIMEOUT, Dialed, FailedDial, dial_once};
 
-/// The first attempt plus at most four more.
-const MAX_ATTEMPTS: usize = 5;
 const TLS_RECORD: u8 = 0x16;
+const TLS_PATIENCE: u64 = 4000;
+const HTTP_PATIENCE: u64 = 8000;
+pub(crate) const DNS_PATIENCE: u64 = 2000;
+const LATER_WIDTH: usize = 2;
+const FAIR_DIAL: Duration = Duration::from_secs(1);
 
 pub(crate) struct SmartMeter<'a> {
     pub tracked: &'a Arc<Tracked>,
@@ -27,6 +30,19 @@ pub(crate) struct SmartMeter<'a> {
 }
 
 impl Meter for SmartMeter<'_> {
+    fn on_first_error(&self) {
+        self.tracked.client_left();
+        self.tracked.client_failed();
+    }
+
+    fn on_first_closed(&self) {
+        self.tracked.client_closed();
+    }
+
+    fn on_first_eof(&self) {
+        self.tracked.client_left();
+    }
+
     fn on_upload(&self, bytes: u64) {
         self.tracked.uploaded(bytes);
         self.flow.on_upload();
@@ -62,6 +78,26 @@ pub(crate) fn classify(tap: SmartFlow, head: &[u8]) -> SmartFlow {
     tap.with_tls(head.first() == Some(&TLS_RECORD))
 }
 
+pub(crate) fn patience(head: &[u8], port: u16) -> Option<u64> {
+    if head.first() == Some(&TLS_RECORD) {
+        return Some(TLS_PATIENCE);
+    }
+    // The client can be too late for the first read, but port 80 carries requests.
+    let request = if head.is_empty() {
+        port == 80
+    } else {
+        is_http_request(head)
+    };
+    request.then_some(HTTP_PATIENCE)
+}
+
+fn is_http_request(head: &[u8]) -> bool {
+    let method = head.iter().take_while(|b| b.is_ascii_uppercase()).count();
+    (3..=7).contains(&method)
+        && head.get(method) == Some(&b' ')
+        && matches!(head.get(method + 1), Some(b'/' | b'*' | b'h'))
+}
+
 fn attempt_deadline(started: Instant, overall: Instant, budget: Option<Duration>) -> Instant {
     match budget {
         Some(budget) => overall.min(started + budget),
@@ -77,7 +113,7 @@ fn budget_ran_out(err: &io::Error, deadline: Instant, overall: Instant, now: Ins
 /// What a dial's failure is judged against, read as the dial begins.
 #[derive(Clone, Copy)]
 pub(crate) struct Before {
-    epoch: u64,
+    pub(crate) epoch: u64,
     proxied: u64,
 }
 
@@ -110,6 +146,14 @@ impl Associating {
         }
     }
 
+    pub(crate) fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    pub(crate) fn epoch(&self) -> Option<u64> {
+        self.before.map(|b| b.epoch)
+    }
+
     pub fn failed(
         self,
         inner: &Inner,
@@ -137,14 +181,6 @@ struct Attempt<'a> {
     inner: &'a Inner,
     runtime: &'a Runtime,
     site: Option<&'a str>,
-}
-
-/// An attempt cut short by its own budget, held until the flow's later attempts say what it meant.
-struct Slow {
-    chain: Box<[Arc<str>]>,
-    kind: OutboundKind,
-    elapsed: Duration,
-    before: Before,
 }
 
 impl Attempt<'_> {
@@ -193,132 +229,250 @@ impl Attempt<'_> {
         outbounds.smart_dial_failed(before.epoch, chain, self.site, err, elapsed, corroborated);
         outbounds.note_dial_failed(chain, kind, Network::Tcp, err);
     }
+}
+pub(crate) fn next_route(
+    out: &Outbounds,
+    flow: &FlowState,
+    initial: &Decision,
+    plan: &concord_group::SmartRetries,
+    tried: &mut Vec<Arc<str>>,
+) -> Option<Decision> {
+    let (route, member) = out.smart_retry_from(
+        &initial.chain,
+        &flow.meta,
+        flow.host.as_deref(),
+        tried,
+        Some(plan),
+    )?;
+    tried.push(member);
+    let mut next = initial.clone();
+    next.reroute(out, route);
+    Some(next)
+}
 
-    /// A node that let its budget run out while another member then connected did not answer a network
-    /// that works: a corroborated failure. When nothing connected, each stands on its own evidence.
-    fn settle(&self, slow: Vec<Slow>, connected: bool) {
-        let err = io::Error::from(io::ErrorKind::TimedOut);
-        for held in slow {
-            let corroborated = connected || held.before.corroborated(self.inner);
-            self.report(
-                &held.chain,
-                held.kind,
-                &err,
-                held.elapsed,
-                held.before,
-                corroborated,
-            );
+/// Retry only before handing a connection to its client; never replay a script or a payload.
+pub(crate) struct TunnelRetry {
+    pub(crate) deadline: Instant,
+    round: usize,
+    swept: bool,
+}
+impl TunnelRetry {
+    pub(crate) fn new(limit: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + limit,
+            round: 0,
+            swept: false,
         }
+    }
+    fn width(&self) -> usize {
+        if self.swept { LATER_WIDTH } else { usize::MAX }
+    }
+    fn dialed(&mut self, attempts: usize) {
+        self.swept |= attempts > LATER_WIDTH;
+    }
+    pub(crate) async fn next(
+        &mut self,
+        out: &Outbounds,
+        flow: &FlowState,
+        previous: &Decision,
+    ) -> Option<Decision> {
+        let now = Instant::now();
+        // DNSDialer and internal fetches call the group directly, without tunnel.retry.
+        if flow.meta.inbound.kind == concord_common::InboundKind::Inner || now >= self.deadline {
+            return None;
+        }
+        let wake = now + SmartRetries::tunnel_wait(self.round, rand::random());
+        self.round += 1;
+        // Back off only between attempts. A wake at the deadline cannot start another dial.
+        if self.round >= SmartRetries::TUNNEL_CALLS || wake >= self.deadline {
+            return None;
+        }
+        tokio::time::sleep_until(wake).await;
+        if Instant::now() >= self.deadline {
+            return None;
+        }
+        let Resolved::Route(route) = out.resolve(
+            &previous.target,
+            &flow.meta,
+            flow.host.as_deref(),
+            concord_group::Touch::Yes,
+        ) else {
+            return None;
+        };
+        if !out.has_smart(&route.chain) || (flow.meta.network == Network::Udp && !route.udp) {
+            return None;
+        }
+        let mut next = previous.clone();
+        next.reroute(out, route);
+        Some(next)
     }
 }
 
-/// Dials a flow whose chain has a smart group, redialling the group's next member after a
-/// node-level failure within the same overall time.
+pub(crate) struct Missed {
+    pub error: io::Error,
+    pub retry: bool,
+    pub dialed: Option<Duration>,
+}
+
+fn udp_repeats(count: usize, policy: &TunnelRetry, flow: &FlowState) -> usize {
+    if count == 1 && !policy.swept && flow.meta.inbound.kind != concord_common::InboundKind::Inner {
+        SmartRetries::udp_attempts(count) - 1
+    } else {
+        0
+    }
+}
+/// Race only the handshakes: a winning NAT publication must preempt every sibling send.
+pub(crate) async fn associate_udp<T, F>(
+    out: &Outbounds,
+    flow: &FlowState,
+    mut first: Decision,
+    limit: Duration,
+    start: impl Fn(Decision, Instant) -> F,
+) -> io::Result<T>
+where
+    F: Future<Output = Result<T, Missed>>,
+{
+    let mut policy = TunnelRetry::new(limit);
+    let host = flow.host.as_deref();
+    loop {
+        let epoch = out.network_epoch();
+        let mut tried: Vec<_> = out.smart_member(&first.chain).into_iter().collect();
+        let plan = out.smart_retries(&first.chain, &flow.meta, host, &tried, true);
+        let count = plan
+            .as_ref()
+            .map_or(1, SmartRetries::total)
+            .min(policy.width());
+        let mut repeats = udp_repeats(count, &policy, flow);
+        let mut route = Some(first.clone());
+        let mut stop = None;
+        let mut pending = Vec::new();
+        let mut last = None;
+        let mut attempts = 0;
+        let mut missed: Vec<(Box<[Arc<str>]>, Duration)> = Vec::new();
+        while route.is_some() || !pending.is_empty() {
+            let mut wake = policy.deadline;
+            if let Some(candidate) = route.take() {
+                let now = Instant::now();
+                if now >= policy.deadline {
+                    break;
+                }
+                if tried.len() < count {
+                    let estimate = out
+                        .smart_timeout(&candidate.chain, &flow.meta, host)
+                        .unwrap_or(Duration::from_secs(1));
+                    let slots = (count - tried.len() + 1).min(SmartRetries::MAX_ATTEMPTS);
+                    wake = now + estimate.min((policy.deadline - now) / slots as u32);
+                }
+                attempts += 1;
+                pending.push((
+                    candidate.chain.clone(),
+                    Box::pin(start(candidate, policy.deadline)),
+                ));
+            }
+            let ready = std::future::poll_fn(|cx| {
+                for (i, (_, attempt)) in pending.iter_mut().enumerate() {
+                    if let std::task::Poll::Ready(result) = attempt.as_mut().poll(cx) {
+                        return std::task::Poll::Ready((i, result));
+                    }
+                }
+                std::task::Poll::Pending
+            });
+            match timeout_at(wake, ready).await {
+                Ok((i, Ok(session))) => {
+                    let (winner, _) = pending.swap_remove(i);
+                    if flow.meta.inbound.kind != concord_common::InboundKind::Inner {
+                        for (chain, elapsed) in missed.iter().filter(|(c, _)| *c != winner) {
+                            out.smart_attempt_failed(epoch, chain, &winner, &flow.meta, *elapsed);
+                        }
+                    }
+                    return Ok(session);
+                }
+                Ok((
+                    i,
+                    Err(Missed {
+                        error: err,
+                        retry,
+                        dialed,
+                    }),
+                )) => {
+                    let (chain, _) = pending.swap_remove(i);
+                    missed.extend(dialed.map(|elapsed| (chain, elapsed)));
+                    let unsupported = matches!(
+                        concord_common::CoreError::find(&err),
+                        Some(concord_common::CoreError::UdpUnsupported(_))
+                    );
+                    if retry || (unsupported && tried.len() < count) {
+                        last = Some(err);
+                    } else {
+                        stop = Some(err);
+                    }
+                }
+                Err(_) if Instant::now() >= policy.deadline => {
+                    last = Some(io::ErrorKind::TimedOut.into());
+                    break;
+                }
+                Err(_) => {}
+            }
+            if stop.is_some() {
+                continue;
+            }
+            if repeats > 0 {
+                repeats -= 1;
+                route = Some(first.clone());
+            } else if tried.len() < count {
+                route = plan
+                    .as_ref()
+                    .and_then(|p| next_route(out, flow, &first, p, &mut tried));
+            }
+        }
+        drop(pending);
+        if let Some(err) = stop {
+            return Err(err);
+        }
+        out.smart_unpin(epoch, &first.chain, &flow.meta, host);
+        policy.dialed(attempts);
+        let Some(next) = policy.next(out, flow, &first).await else {
+            return Err(last.unwrap_or_else(|| io::ErrorKind::TimedOut.into()));
+        };
+        first = next;
+    }
+}
+
 pub(crate) async fn dial(
     inner: &Inner,
     runtime: &Runtime,
     flow: &mut FlowState,
     mut decision: Decision,
-    mut dst: Address,
-    mut upstream: Option<Upstream<'_>>,
+    dst: Address,
+    upstream: Option<Upstream<'_>>,
 ) -> Result<Dialed, FailedDial> {
-    let site = Outbounds::smart_site(&flow.meta, flow.host.as_deref());
-    let overall = Instant::now() + DIAL_TIMEOUT;
-    let mut tried: Vec<_> = runtime
-        .outbounds
-        .smart_member(&decision.chain)
-        .into_iter()
-        .collect();
-    let mut slow = Vec::new();
+    let mut retry = TunnelRetry::new(DIAL_TIMEOUT);
     loop {
-        let tap = site
-            .as_ref()
-            .and_then(|site| runtime.outbounds.smart_flow(&decision.chain, site));
-        let started = Instant::now();
-        let budget = if tried.len() < MAX_ATTEMPTS {
-            runtime.outbounds.smart_attempt_budget(
-                &decision.chain,
-                &flow.meta,
-                flow.host.as_deref(),
-                &tried,
-            )
-        } else {
-            None
-        };
-        let deadline = attempt_deadline(started, overall, budget);
-        let mut before = None;
-        let outcome = async {
-            if tried.len() > 1
-                && let Some(dns) = &mut upstream
-            {
-                dst = match dns.aim(runtime, flow, &decision) {
-                    Some(target) => target,
-                    None => timeout_at(deadline, dns.lookup.lookup(&flow.meta.dst)).await??,
-                };
-            }
-            before = Some(Before::now(inner, &runtime.outbounds));
-            dial_once(runtime, flow, &mut decision, &dst, deadline).await
-        }
-        .await;
-        let elapsed = started.elapsed();
-        let attempt = Attempt {
+        match batch::dial_group(
             inner,
             runtime,
-            site: site.as_deref(),
-        };
-        let err = match outcome {
-            Ok(remote) => {
-                attempt.settle(slow, true);
-                return Ok(attempt.connected(remote, decision, tap, elapsed));
-            }
-            Err(err) => err,
-        };
-
-        let now = Instant::now();
-        let can_retry =
-            tried.len() < MAX_ATTEMPTS && now < overall && Outbounds::smart_retryable(&err);
-        let mut quiet = None;
-        if let Some(before) = before {
-            if can_retry && budget_ran_out(&err, deadline, overall, now) {
-                quiet = Some(before);
-            } else {
-                attempt.report_failure(&decision, &err, elapsed, before);
+            flow,
+            decision.clone(),
+            dst.clone(),
+            upstream.clone(),
+            &mut retry,
+        )
+        .await
+        {
+            Ok(result) => return Ok(result),
+            Err(failed) => {
+                if !Outbounds::smart_retryable(&failed.error) {
+                    return Err(failed);
+                }
+                let Some(next) = retry.next(&runtime.outbounds, flow, &decision).await else {
+                    return Err(failed);
+                };
+                decision = next;
             }
         }
-        let next = if can_retry {
-            runtime
-                .outbounds
-                .smart_retry(&decision.chain, &flow.meta, flow.host.as_deref(), &tried)
-        } else {
-            None
-        };
-        let Some((route, member)) = next else {
-            attempt.settle(slow, false);
-            if let Some(before) = quiet {
-                attempt.report_failure(&decision, &err, elapsed, before);
-            }
-            return Err(FailedDial::logged(flow, decision, err));
-        };
-        tracing::debug!(
-            "[{}] dial {} --> {} error: {err}, retry through {member} (attempt {})",
-            flow.network_name(),
-            decision.chain_text(),
-            flow.remote_text(),
-            tried.len() + 1
-        );
-        if let Some(before) = quiet {
-            slow.push(Slow {
-                chain: decision.chain.clone(),
-                kind: decision.leaf.info().kind,
-                elapsed,
-                before,
-            });
-        }
-        decision.reroute(&runtime.outbounds, route);
-        tried.push(member);
     }
 }
-
+mod batch;
 #[cfg(test)]
 pub(crate) mod tests {
     mod attached;
@@ -647,6 +801,30 @@ rules: ['DOMAIN,nested.org,outer', 'MATCH,s']"
         );
         assert_eq!(end.remote_first, None);
         assert!(!end.cancelled);
+    }
+
+    #[test]
+    fn only_a_tls_hello_or_an_http_request_calls_for_an_answer() {
+        assert_eq!(patience(&[0x16, 3, 1], 8443), Some(TLS_PATIENCE));
+        for head in [
+            &b"GET / HTTP/1.1\r\n"[..],
+            b"OPTIONS * HTTP/1.1\r\n",
+            b"POST http://a.test/ HTTP/1.1\r\n",
+            b"PRI * HTTP/2.0\r\n",
+        ] {
+            assert_eq!(patience(head, 8080), Some(HTTP_PATIENCE));
+        }
+        assert_eq!(patience(b"", 80), Some(HTTP_PATIENCE));
+        for (head, port) in [
+            (&b""[..], 8080),
+            (b"SSH-2.0-x\r\n", 22),
+            (b"EHLO a\r\n", 25),
+            (b"USER a b c d\r\n", 6667),
+            (b"GET", 8080),
+            (b"\x00\x01", 80),
+        ] {
+            assert_eq!(patience(head, port), None, "{head:?}");
+        }
     }
 
     #[test]

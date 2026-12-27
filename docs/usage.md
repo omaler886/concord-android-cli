@@ -106,8 +106,8 @@ in place, and the error is logged.
 
 ## Smart Groups
 
-Use a `smart` group to pick a member for new connections from both URL tests and recent traffic. For example,
-this group prefers `East` by dividing its delay by 1.5. Replace the member names and test URL with your own.
+Use a `smart` group to pick a member for new connections using URL tests and traffic history.
+This example gives `East` a higher priority. Replace the member names and test URL with your own.
 
 ```yaml
 proxy-groups:
@@ -118,39 +118,26 @@ proxy-groups:
     interval: 300
     tolerance: 20
     policy-priority: '^East$:1.5'
+    uselightgbm: false
+    prefer-asn: false
+    collectdata: false
 ```
 
-The dashboard's `now` shows the first choice for a new site. Lower scores win. The group starts with the median
-successful probe delay, applies the priority factor and adds a penalty for failures. Failed dials, failed UDP
-associations and proxy errors before the first response count as failures. It keeps the previous choice
-while it is within `tolerance` milliseconds of the best. Selecting a member manually pins it until you clear the
-selection or the member is ejected. The dashboard shows the pin as `fixed`.
+Smart considers connection success, first responses, transfer rates and duration. TCP and UDP rank members
+separately. A manual selection prevents automatic failover until cleared. Unpinned groups can try alternatives
+for new connections without terminating established streams. `prefer-asn` enables additional DNS lookups to
+group traffic by the destination network when ASN data is available.
 
-- **Slow connections across sites.** Two consecutive slow TCP dials through the same member to different sites
-  raise its delay to at least the shorter of the two times, before applying the priority factor. Each dial must
-  succeed, take more than three times the probe delay and exceed it by more than `tolerance`. A normal dial clears
-  the correction. It also expires after one `interval` without fresh confirmation (300 seconds without a schedule).
-  This affects both new TCP sites and UDP.
-- **Intermittently slow members.** A member can be slow too often to trust while usual dials keep clearing the
-  correction above. A TCP dial or TLS first response is slow for the member when it exceeds both thresholds against
-  the probe delay and against the site's best time on that member. Slow dials to two sites among the member's last
-  ten dials, or slow first responses from three sites among its last ten, raise its delay to at least the shortest
-  of them for one `interval`. URL tests count too: when at least three of the last ten are slow against the
-  member's usual test, the third slowest replaces the median, unless the member's last ten dials were all usual.
-- **One slow site.** TCP remembers a member for an hour after each use, by registrable domain or destination IP.
-  Faster probes elsewhere alone leave it there. If two dials in a row or two TLS first responses in a row exceed
-  both thresholds above against the site's best time on that member, the next connection can try the default or
-  runner-up. The group takes the shorter of the two slow times and divides it by the current member's priority
-  factor. The alternative's score must beat that value by more than `tolerance`. If the new member is also slow,
-  the site stops trying alternatives for slowness until that same measure recovers. UDP keeps no per-site history.
+Heuristic scoring needs no model. Set `uselightgbm: true` to use a compatible `Model.bin` in the home directory
+once the group has observations. If missing or invalid, the core can fetch it from `lgbm-url` or the default
+model source, even if `lgbm-auto-update` is off. Periodic updates are opt-in; `lgbm-update-interval` is in
+hours and defaults to 72. If no usable model is available, scoring falls back to heuristics.
 
-A dial or first response counts only while the site keeps the same binding to that member from the start of
-the dial. A retry or a manual pin can use a member outside that binding. When the user-space TUN stack takes
-over a connection, its byte totals confirm a response without giving the group a first-response time.
-Existing connections keep running. Learning stays in memory and resets on a network or membership change.
-If two providers use the same member name, the group skips latency learning for that name. Give members unique
-names to let the group learn from each one. Transfer speed after the first byte has no effect.
-See [compatibility](compatibility.md) for unsupported model and data collection options.
+Smart can query exit information from Cloudflare Trace, ip.sb and ipwho.is, and check how a site responds via
+candidate routes. Direct members can make direct requests. Protect the home directory: `smart-*.json` history
+can contain names, addresses, rules and destinations. Training data collection is separate and off by default.
+`collectdata: true` writes samples to `smart_weight_data.csv`; `sample-rate` is the fraction to collect, and
+`profile.smart-collector-size` limits the file in MiB (default 100). Never publish these files with a profile.
 
 ## The Home Directory
 

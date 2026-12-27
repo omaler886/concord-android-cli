@@ -22,6 +22,16 @@ fn manager_rejects_unusable_android_profiles_before_launch() {
             .output()
             .unwrap();
         assert_eq!(output.status.success(), valid, "{profile}: {output:?}");
+        if !valid {
+            let start = Command::new(env!("CARGO_BIN_EXE_concord"))
+                .arg("-d")
+                .arg(dir.path())
+                .arg("-f")
+                .arg(&file)
+                .output()
+                .unwrap();
+            assert_eq!(start.status.code(), Some(1), "{profile}: {start:?}");
+        }
         assert_eq!(std::fs::read_to_string(&original).unwrap(), "untouched");
     }
 }

@@ -35,7 +35,10 @@ pub fn dispatch(check: bool, args: impl Iterator<Item = String>) -> ExitCode {
     // The host owns its profiles, including any config.yaml in the supplied directory.
     options.home.push("concord-state");
     options.managed = true;
-    super::block_on(|| standalone::run(super::control(false, true), options))
+    super::block_on(|| async {
+        let control = super::control(false, true);
+        standalone::run(control, options).await
+    })
 }
 
 fn usage() -> ExitCode {

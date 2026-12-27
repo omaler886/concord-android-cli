@@ -36,16 +36,18 @@ jobs:
         run: |
           channel=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
           rustup toolchain install "$channel" --profile minimal --target aarch64-linux-android --no-self-update
+      - uses: ./.github/actions/ca-bundle
+      - name: Check managed mode before the NDK selects the Android C++ runtime
+        timeout-minutes: 25
+        run: CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked -p concord-desktop --test managed
       - uses: ./.github/actions/android-ndk
         with:
           target: aarch64-linux-android
           clang: aarch64-linux-android
           abi: arm64-v8a
-      - uses: ./.github/actions/ca-bundle
       - name: Build and validate Android executable
         id: verify
         run: |
-          CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked -p concord-desktop --test managed
           bash android-cli/build.sh
           cd dist-android-cli
           sha256sum -c SHA256SUMS

@@ -31,6 +31,36 @@ const DEFAULT_MTU: u32 = 9000;
 const DEFAULT_INET4: &str = "198.18.0.1/30";
 const DEFAULT_INET6: &str = "fdfe:dcba:9876::1/126";
 
+/// This mode never changes system routes, firewall rules or the system resolver.
+pub(crate) fn check_android_tun(tun: &TunConfig, ipv6: bool) -> Result<(), Failure> {
+    if !tun.enable {
+        return Ok(());
+    }
+    if tun.auto_route || tun.auto_redirect || tun.strict_route {
+        return Err(Failure::core(
+            "Android CLI TUN requires external routing: set tun.auto-route, auto-redirect and strict-route to false",
+        ));
+    }
+    let name = tun.device.as_str();
+    if name.len() > 15
+        || matches!(name, "." | ".." | "lo")
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+    {
+        return Err(Failure::core(
+            "invalid tun.device: use an unused interface name of at most 15 ASCII letters, digits, dots, underscores or hyphens",
+        ));
+    }
+    let minimum = if ipv6 { 1280 } else { 576 };
+    if tun.mtu != 0 && !(minimum..=65_535).contains(&tun.mtu) {
+        return Err(Failure::core(format!("tun.mtu must be {minimum}..65535")));
+    }
+    concord_tun::DnsMatcher::parse(tun.dns_hijack.iter().map(String::as_str))
+        .map_err(|error| Failure::core(error.to_string()))?;
+    Ok(())
+}
+
 /// mihomo's order: the core's dials bind past the device before its routes go in, and follow
 /// the routing table again only once the routes are gone. Sessions and resolver connections
 /// dialled before the device existed are unbound, so its routes would take them in; they are

@@ -167,6 +167,7 @@ impl Engine {
         shape(&mut built, standalone, previous, keep);
         plan.accept.listen(&mut built.applied, !accepted, previous);
         let applied = &built.applied;
+        self.check_tun_change(previous, applied)?;
         let controller = &applied.general.external_controller;
         peer_ports::refuse_own_ports(applied, controller, state.listeners.system_proxy())?;
         #[cfg(any(test, feature = "test-support"))]

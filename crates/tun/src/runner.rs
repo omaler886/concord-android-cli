@@ -52,6 +52,9 @@ pub struct StartError {
 
 pub enum DeviceSource {
     Create,
+    /// The Android CLI creates only the interface. Its launcher owns all routing.
+    #[cfg(target_os = "android")]
+    AndroidRoot,
     /// The descriptor of an interface the host's VPN service created.
     #[cfg(unix)]
     Adopt(std::os::fd::OwnedFd),
@@ -214,6 +217,8 @@ async fn create_device(options: &TunOptions) -> io::Result<TunDevice> {
 fn routes_on(source: &DeviceSource) -> Os {
     match source {
         DeviceSource::Create => Os::current(),
+        #[cfg(target_os = "android")]
+        DeviceSource::AndroidRoot => Os::Other,
         #[cfg(unix)]
         DeviceSource::Adopt(_) => Os::Other,
     }
@@ -227,6 +232,8 @@ async fn open(
     let os = routes_on(&source);
     let device = match source {
         DeviceSource::Create => create_device(options).await,
+        #[cfg(target_os = "android")]
+        DeviceSource::AndroidRoot => TunDevice::create_android_root(options),
         #[cfg(unix)]
         DeviceSource::Adopt(fd) => TunDevice::adopt(fd),
     }

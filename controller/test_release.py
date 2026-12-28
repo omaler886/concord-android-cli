@@ -51,7 +51,8 @@ class GitHub:
         self.rows[tag_name] = dict(id=number, tag_name=tag_name, name=name, body=body, draft=False,
                                    prerelease=prerelease, published_at=f"{number:06}", author={"login": r.BOT})
         if options:
-            assert options["make_latest"] == "false" and prerelease and tag_name not in self.tags
+            assert options["make_latest"] == "false" and prerelease
+            assert self.tags.get(tag_name, options["target_commitish"]) == options["target_commitish"]
             self.tags[tag_name] = options["target_commitish"]
             self.files[tag_name] = {}
 
@@ -160,6 +161,17 @@ class Publication(unittest.TestCase):
         self.hub.writes.clear()
         self.publish()
         self.assertFalse(self.hub.writes)
+
+    def test_precreated_history_tag_must_match_the_previous_source(self):
+        sums = [r.digest(self.hub.files[tag][r.ZIPS[i]]) for i, tag in enumerate(r.TAGS)]
+        tag = r.history(OLD, sums)[0]
+        self.hub.tags[tag] = NEW[0]
+        with self.assertRaisesRegex(ValueError, "points elsewhere"):
+            self.publish()
+        self.assertFalse(self.hub.writes)
+        self.hub.tags[tag] = OLD[0]
+        self.publish()
+        self.assertEqual(r.owned(r.release(tag)), OLD)
 
     def test_bad_inputs_do_not_publish(self):
         for args in [(), ("1", "2"), NEW[::-1]]:

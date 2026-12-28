@@ -1,0 +1,45 @@
+name: Verify and recover the initial paired release
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: paired-android
+  cancel-in-progress: false
+jobs:
+  recover:
+    if: github.event.repository.id == 1513306894 && github.ref == 'refs/heads/automation'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_REPO: ${{ github.repository }}
+      CLI: 9e840e483b4188cfddd262c31458f1714a209eee
+      SMART: 78391e7b0f3d02b31d449010a42b35feae0d6607
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify original workflow and successful job identities
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/git/ref/heads/automation" --jq .object.sha)" = "$GITHUB_SHA"
+          gh api "repos/$GH_REPO/actions/runs/52227257275" | jq -e '.head_branch=="automation" and .head_sha=="5bd6d97be18bebf9496b252f8225d8e7add09c4c" and .workflow_id==471111873 and .run_attempt==1 and .event=="workflow_dispatch"'
+          gh api "repos/$GH_REPO/actions/runs/52227257275/jobs" | jq -e '[.jobs[]|select(.conclusion=="success")|.name] | contains(["prepare","build (android-cli)","build (smart)"])'
+          python3 -B -m unittest discover -s controller -p test_release.py -v
+          mkdir incoming
+          gh api "repos/$GH_REPO/actions/artifacts/18024430570/zip" > android-cli.zip
+          echo '5f8861127c1708ac4df1cd48eecbb0bf9b37a241ed8cbeb3edd408a03bdd6e18  android-cli.zip' | sha256sum -c -
+          python3 -I -m zipfile -e android-cli.zip incoming/android-cli
+          gh api "repos/$GH_REPO/actions/artifacts/18023263464/zip" > smart.zip
+          echo 'bb58a75dbc26f35e088e7bbcd620d9f5624a3663ea61faf4f5dd60d62b20bf46  smart.zip' | sha256sum -c -
+          python3 -I -m zipfile -e smart.zip incoming/smart
+      - name: Publish only the two pinned builds
+        working-directory: incoming
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I ../controller/release.py "$CLI" "$SMART"

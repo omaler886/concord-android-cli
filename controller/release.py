@@ -207,7 +207,10 @@ def backup(shas, pair):
     files = {name: pair[i][name] for i, name in enumerate(ZIPS)}
     tag, name, body, files[SUMS] = history(shas, [digest(data) for data in files.values()])
     if not any(r["tag_name"] == tag for r in histories()):
-        require(not api("/git/matching-refs/tags/" + tag), "history tag already exists: " + tag)
+        # A maintainer can pre-create the exact historical source tag if the release
+        # token cannot tag a past commit. Never repoint a pre-existing tag.
+        if api("/git/matching-refs/tags/" + tag):
+            require(ref("tags/" + tag) == shas[0], "history tag points elsewhere: " + tag)
         api("/releases", "POST", tag_name=tag, name=name, body=body, target_commitish=shas[0],
             prerelease=True, make_latest="false")
     row = release(tag)

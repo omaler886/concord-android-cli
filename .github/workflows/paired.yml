@@ -1,0 +1,195 @@
+name: Concord Android paired release
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: paired-android
+  cancel-in-progress: false
+env:
+  GH_REPO: ${{ github.repository }}
+jobs:
+  prepare:
+    if: github.event.repository.id == 1513306894 && github.ref == 'refs/heads/automation'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      changed: ${{ steps.seal.outputs.changed }}
+      cli: ${{ steps.plan.outputs.cli }}
+      smart: ${{ steps.plan.outputs.smart }}
+      core: ${{ steps.plan.outputs.core }}
+      digest: ${{ steps.seal.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Test controller offline
+        run: python3 -B -m unittest discover -s controller -v
+      - name: Project upstream changes into candidate branches
+        id: plan
+        run: |
+          set -euo pipefail
+          git init -q product
+          cd product
+          git remote add origin "https://github.com/$GH_REPO.git"
+          git fetch --no-tags origin "refs/heads/*:refs/remotes/origin/*"
+          git switch --detach origin/main
+          python3 -B ../controller/sync.py
+          cli=$(git rev-parse refs/heads/android-cli)
+          smart=$(git rev-parse refs/heads/smart)
+          core=$(git rev-parse refs/heads/main)
+          printf "cli=%s\nsmart=%s\ncore=%s\n" "$cli" "$smart" "$core" >> "$GITHUB_OUTPUT"
+          printf "Core %s · CLI %s · Smart %s\n" "$core" "$cli" "$smart" >> "$GITHUB_STEP_SUMMARY"
+      - name: Check both rolling channels and recovery copy
+        id: live
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLI: ${{ steps.plan.outputs.cli }}
+          SMART: ${{ steps.plan.outputs.smart }}
+        run: python3 -B controller/current.py "$CLI" "$SMART"
+      - name: Seal unpublished candidate pair
+        id: seal
+        working-directory: product
+        env:
+          READY: ${{ steps.live.outputs.ready }}
+        run: |
+          if [[ $READY == true ]]; then
+            echo "Already published; skipping both builds." >> "$GITHUB_STEP_SUMMARY"
+            echo changed=false >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git bundle create ../pair.bundle refs/heads/main refs/heads/android-cli refs/heads/smart
+          echo "digest=$(sha256sum ../pair.bundle | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo changed=true >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: steps.seal.outputs.changed == 'true'
+        with:
+          name: source-pair
+          path: pair.bundle
+          retention-days: 3
+          if-no-files-found: error
+          overwrite: true
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.changed == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [android-cli, smart]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      VARIANT: ${{ matrix.variant }}
+      EXPECTED: ${{ matrix.variant == 'smart' && needs.prepare.outputs.smart || needs.prepare.outputs.cli }}
+      DIGEST: ${{ needs.prepare.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: source-pair
+      - name: Verify source and install pinned Rust
+        run: |
+          echo "$DIGEST  pair.bundle" | sha256sum -c -
+          git clone --branch "$VARIANT" pair.bundle product
+          cd product
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          channel=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$channel" --profile minimal --target aarch64-linux-android --no-self-update
+      - name: Install pinned CA certificates
+        working-directory: product
+        run: |
+          curl -fsSL --retry 3 -o assets/ca-certificates.crt https://curl.se/ca/cacert-2026-09-25.pem
+          echo "a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505  assets/ca-certificates.crt" | sha256sum -c -
+      - name: Check manager, startup, TUN and variant behavior
+        working-directory: product
+        run: bash ../controller/check.sh "$VARIANT"
+      - uses: ./product/.github/actions/android-ndk
+        with:
+          target: aarch64-linux-android
+          clang: aarch64-linux-android
+          abi: arm64-v8a
+      - name: Build and verify ARM64 Android CLI
+        working-directory: product
+        run: |
+          bash android-cli/build.sh
+          cd dist-android-cli
+          sha256sum -c SHA256SUMS
+          test "$(cat SOURCE_COMMIT)" = "$EXPECTED"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ matrix.variant }}
+          path: product/dist-android-cli/
+          retention-days: 3
+          if-no-files-found: error
+          overwrite: true
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      CLI: ${{ needs.prepare.outputs.cli }}
+      SMART: ${{ needs.prepare.outputs.smart }}
+      CORE: ${{ needs.prepare.outputs.core }}
+      DIGEST: ${{ needs.prepare.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: source-pair
+          path: incoming/source-pair
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: android-cli
+          path: incoming/android-cli
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: smart
+          path: incoming/smart
+      - name: Promote only verified commits, then publish both channels
+        working-directory: incoming
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "$DIGEST  source-pair/pair.bundle" | sha256sum -c -
+          test "$(gh api "repos/$GH_REPO/git/ref/heads/automation" --jq .object.sha)" = "$GITHUB_SHA"
+          git init --bare -q --initial-branch=unused verified.git
+          git -C verified.git -c fetch.fsckObjects=true fetch --no-tags ../source-pair/pair.bundle "refs/heads/*:refs/heads/*"
+          for branch in main android-cli smart; do
+            case "$branch" in main) sha=$CORE ;; android-cli) sha=$CLI ;; smart) sha=$SMART ;; esac
+            test "$(git -C verified.git rev-parse "refs/heads/$branch")" = "$sha"
+          done
+          gh auth setup-git
+          git -C verified.git push --atomic "https://github.com/$GH_REPO.git" refs/heads/main refs/heads/android-cli refs/heads/smart
+          python3 -I ../controller/release.py "$CLI" "$SMART"
+  notify:
+    needs: [prepare, build, publish]
+    if: always() && github.event.repository.id == 1513306894 && github.ref == 'refs/heads/automation' && (failure() || cancelled())
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      contents: read
+    steps:
+      - name: Open or update the failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          title='[Android] 双版自动更新失败'
+          states=$(jq -r 'to_entries | map(.key + ": " + .value.result) | join(" / ")' <<< "$RESULTS")
+          body="$states · [运行日志]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID)。请检查冲突、测试或发布状态；发布中断时先核对历史备份与两个渠道。"
+          number=$(gh api "repos/$GH_REPO/issues?state=open&per_page=100" --jq '.[] | select(.user.login=="github-actions[bot]" and .title=="[Android] 双版自动更新失败") | .number' | head -1)
+          if [[ -n $number ]]; then
+            gh issue comment "$number" --repo "$GH_REPO" --body "$body"
+          else
+            gh issue create --repo "$GH_REPO" --title "$title" --body "$body"
+          fi

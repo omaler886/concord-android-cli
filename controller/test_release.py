@@ -52,8 +52,12 @@ class GitHub:
                                    prerelease=prerelease, published_at=f"{number:06}", author={"login": r.BOT})
         if options:
             assert options["make_latest"] == "false" and prerelease
-            assert self.tags.get(tag_name, options["target_commitish"]) == options["target_commitish"]
-            self.tags[tag_name] = options["target_commitish"]
+            if tag_name in self.tags:
+                assert "target_commitish" not in options
+            else:
+                target = options["target_commitish"]
+                assert target != self.heads["android-cli"]
+                self.tags[tag_name] = self.heads.get(target, target)
             self.files[tag_name] = {}
 
     def view(self, tag):

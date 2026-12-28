@@ -209,10 +209,13 @@ def backup(shas, pair):
     if not any(r["tag_name"] == tag for r in histories()):
         # A maintainer can pre-create the exact historical source tag if the release
         # token cannot tag a past commit. Never repoint a pre-existing tag.
+        target = {}
         if api("/git/matching-refs/tags/" + tag):
             require(ref("tags/" + tag) == shas[0], "history tag points elsewhere: " + tag)
-        api("/releases", "POST", tag_name=tag, name=name, body=body, target_commitish=shas[0],
-            prerelease=True, make_latest="false")
+        else:
+            target["target_commitish"] = BRANCHES[0] if ref("heads/" + BRANCHES[0]) == shas[0] else shas[0]
+        api("/releases", "POST", tag_name=tag, name=name, body=body,
+            prerelease=True, make_latest="false", **target)
     row = release(tag)
     require(owned(row, partial=True) == shas and ref("tags/" + tag) == shas[0],
             "unrecognized history: " + tag)

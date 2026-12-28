@@ -21,7 +21,7 @@ CONCORD_VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.tom
 export CONCORD_VERSION
 variant=CLI
 if [[ -f android-cli/SMART-NOTICES.txt ]]; then variant=Smart; fi
-export ANDROID_CLI_LABEL="$variant-$(git rev-parse --short=12 HEAD)"
+export ANDROID_CLI_LABEL="$variant-$(git rev-parse --short=12 HEAD)-root"
 test -x "$CC_aarch64_linux_android"
 test -s assets/ca-certificates.crt || { echo "Install the pinned CA bundle first" >&2; exit 1; }
 echo "a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505  assets/ca-certificates.crt" | sha256sum -c -

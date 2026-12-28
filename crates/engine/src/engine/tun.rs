@@ -144,6 +144,38 @@ impl TunDevice {
 }
 
 impl Engine {
+    /// Only the standalone process owns its interface. An embedded Android host
+    /// still opens its own VPN descriptor and may replace it independently.
+    pub(super) fn android_cli(&self) -> bool {
+        cfg!(target_os = "android")
+            && self.env.host.platform == concord_config::Platform::Android
+            && self.config.is_standalone()
+    }
+
+    pub(super) fn check_tun_change(
+        &self,
+        previous: Option<&Applied>,
+        next: &Applied,
+    ) -> Result<(), crate::error::Failure> {
+        if !self.android_cli() {
+            return Ok(());
+        }
+        crate::tun::check_android_tun(&next.tun, next.general.ipv6)?;
+        // Replacing a live device would tear down routes owned by another process.
+        // Reject before saving the new profile, including controller-originated edits.
+        if let Some(old) = previous
+            && (old.tun.enable || next.tun.enable)
+            && (old.tun != next.tun
+                || old.tun_inet4 != next.tun_inet4
+                || old.general.ipv6 != next.general.ipv6)
+        {
+            return Err(crate::error::Failure::core(
+                "restart the Android CLI to change TUN settings, IPv6 or the TUN address",
+            ));
+        }
+        Ok(())
+    }
+
     fn begin_tun(
         &self,
         options: &TunOptions,
@@ -174,10 +206,11 @@ impl Engine {
     /// `listener.ReCreateTun`: a running device with the same settings is left alone,
     /// and a start that failed is tried again by the next call.
     pub(super) async fn reconcile_tun(&self, tun: &mut TunDevice, applied: &Applied) {
-        if self.env.host.platform.host_owns_tun() {
+        if self.env.host.platform.host_owns_tun() && !self.android_cli() {
             return;
         }
-        let ipv6 = applied.general.ipv6 && host_has_ipv6(&concord_platform::interface_addrs());
+        let ipv6 = applied.general.ipv6
+            && (self.android_cli() || host_has_ipv6(&concord_platform::interface_addrs()));
         let redirect = redirect::resolved(&applied.tun, applied.general.routing_mark);
         let desired = DesiredTun::of(&applied.tun, applied.tun_inet4, ipv6, redirect);
         let same = tun.desired.as_ref() == Some(&desired);
@@ -221,15 +254,20 @@ impl Engine {
             platform: self.env.platform.clone(),
             sockets: self.env.sockets.clone(),
             tunnel: self.env.tunnel.clone(),
-            auto_detect: applied.tun.auto_detect_interface,
+            auto_detect: !self.android_cli() && applied.tun.auto_detect_interface,
         });
-        let starting = self.begin_tun(
-            &options,
-            DeviceSource::Create,
-            congestion,
-            Some(exclusion),
-            sets,
-        );
+        #[cfg(target_os = "android")]
+        let (options, source) = {
+            let mut options = options;
+            options.device.get_or_insert_with(|| "concord0".to_owned());
+            if applied.tun.mtu == 0 {
+                options.mtu = 1500;
+            }
+            (options, DeviceSource::AndroidRoot)
+        };
+        #[cfg(not(target_os = "android"))]
+        let source = DeviceSource::Create;
+        let starting = self.begin_tun(&options, source, congestion, Some(exclusion), sets);
         if let Err(err) = tun.admit(starting).await {
             self.tun_failed(applied, err.kind, &err);
         }

@@ -66,7 +66,7 @@ fn main() -> ExitCode {
     if first == "-d" || first == "-f" {
         return managed::dispatch(false, std::iter::once(first).chain(args));
     }
-    if first == "-t" && args.peek().is_some_and(|s| s == "-d") {
+    if first == "-t" && args.peek().is_some_and(|s| s == "-d" || s == "-f") {
         return managed::dispatch(true, args);
     }
     if first == "-t" {

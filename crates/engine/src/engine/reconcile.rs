@@ -160,7 +160,7 @@ impl Engine {
         self.env.mesh.halt();
         self.set_running(false);
         state.listeners.stop().await;
-        if !self.env.host.platform.host_owns_tun() {
+        if !self.env.host.platform.host_owns_tun() || self.android_cli() {
             state.tun.close().await;
         }
         self.reset_resolver_connections();

@@ -163,11 +163,12 @@ pub async fn check_android_service(path: String) -> Result<Vec<WarningView>, Fai
             ..Default::default()
         };
         let (profile, _) = apply::load(raw, &context)?;
-        if profile.tun.enable {
+        if profile.tun.enable && !cfg!(target_os = "android") {
             return Err(Failure::core(
-                "Android standalone mode has no VPN descriptor; disable TUN and use Redirect",
+                "Android managed TUN requires the Android CLI",
             ));
         }
+        crate::tun::check_android_tun(&profile.tun, profile.general.ipv6)?;
         let warnings = crate::views::warning_views(&profile);
         if let Some(warning) = warnings.iter().find(|w| w.code() == "privileged_port") {
             return Err(Failure::core(format!(

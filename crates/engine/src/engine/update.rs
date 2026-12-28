@@ -168,7 +168,10 @@ impl Engine {
         let mut next = applied.expect("checked before hand-over").clone();
         request.general.assign(&mut next.general, &mut next.tun);
         let system_proxy = state.listeners.system_proxy();
-        let saved = self.save_update(&mut next, &request, system_proxy).await;
+        let saved = match self.check_tun_change(applied, &next) {
+            Ok(()) => self.save_update(&mut next, &request, system_proxy).await,
+            Err(error) => Err(error),
+        };
         if let Err(failure) = saved {
             if let Some(on_committed) = on_committed {
                 on_committed(Outcome::Failed(&failure));

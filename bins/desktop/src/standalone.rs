@@ -128,8 +128,13 @@ pub async fn run(control: Arc<Control>, options: Options) -> ExitCode {
         None => ExitCode::SUCCESS,
         Some(Ok(home)) => {
             eprintln!("[INFO] started");
-            serve(&control, &options, &home, terminated, hangup).await;
-            ExitCode::SUCCESS
+            tokio::select! {
+                () = serve(&control, &options, &home, terminated, hangup) => ExitCode::SUCCESS,
+                fault = tun_failure(&control), if cfg!(target_os = "android") => {
+                    eprintln!("[ERROR] TUN stopped: {fault}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         Some(Err(message)) => {
             eprintln!("[ERROR] {message}");
@@ -140,6 +145,20 @@ pub async fn run(control: Arc<Control>, options: Options) -> ExitCode {
     let _ = controller.await;
     super::shut_down(&control).await;
     code
+}
+
+async fn tun_failure(control: &Control) -> String {
+    // Subscribe before reading so a driver failure between startup and serve is not lost.
+    let engine = control.engine();
+    let mut state = engine.standing();
+    loop {
+        if let Some(fault) = engine.tun_fault() {
+            return fault.message;
+        }
+        if state.changed().await.is_err() {
+            return "engine state unavailable".into();
+        }
+    }
 }
 
 async fn start(control: &Arc<Control>, options: &Options) -> Result<PathBuf, String> {
@@ -168,6 +187,11 @@ async fn start(control: &Arc<Control>, options: &Options) -> Result<PathBuf, Str
         .engine_start(Default::default())
         .await
         .map_err(|err| err.to_string())?;
+    if cfg!(target_os = "android")
+        && let Some(fault) = control.engine().tun_fault()
+    {
+        return Err(fault.message);
+    }
     Ok(home)
 }
 
@@ -191,7 +215,7 @@ async fn load(control: &Control, options: &Options, home: &Path) -> Result<(), S
         Some(config) => absolute(config).map_err(|err| err.to_string())?,
         None => home.join(CONFIG_FILE),
     };
-    if options.managed {
+    if options.managed || cfg!(target_os = "android") {
         concord_engine::ops::check_android_service(source.to_string_lossy().into_owned())
             .await
             .map_err(|error| error.to_string())?;
@@ -201,7 +225,9 @@ async fn load(control: &Control, options: &Options, home: &Path) -> Result<(), S
         .await
     {
         Ok(applied) => applied,
-        Err(err) if options.managed => return Err(format!("{}: {err}", source.display())),
+        Err(err) if options.managed || cfg!(target_os = "android") => {
+            return Err(format!("{}: {err}", source.display()));
+        }
         // A profile that loads but cannot be built falls back while no config is in force: the
         // core runs the built-in default, which a controller can replace.
         Err(err)

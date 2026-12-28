@@ -1,6 +1,6 @@
 # Concord Android CLI（非官方 ARM64 独立构建）
 
-Smart 版在上游 Concord 内核上加入了 FlClash-Smart v0.9.7.3 的 Smart 选路功能。适用于 Android 7.0+（API 24）ARM64，不是 APK 或 libconcord.so，不需要 FlClash。版本输出含构建类型和源码提交前 12 位，完整提交见 SOURCE_COMMIT。
+Smart 版在上游 Concord 内核上加入了 FlClash-Smart 的 Smart 选路功能（来源提交见 SMART-NOTICES.txt）。适用于 Android 7.0+（API 24）ARM64，不是 APK 或 libconcord.so，不需要 FlClash。版本输出含构建类型和源码提交前 12 位，完整提交见 SOURCE_COMMIT。
 
 在电脑上核对 SHA256SUMS，将文件放进安卓 shell 有权执行且仅自己使用的新目录。不要从共享存储直接执行。以下是设备端的示例，在该目录中运行：
 
@@ -16,19 +16,34 @@ export TMPDIR="$PWD"
 
 示例仅提供 127.0.0.1:29871 上的 HTTP / SOCKS5 直连代理，无远程节点，无认证，不接管系统流量。仅用于可信测试设备。请避免占用已有端口。前台 Ctrl+C 停止。工作目录须独立，内核会维护其中的配置副本。
 
-## Android 管理器兼容模式
+## 通用 Android Root CLI（外部脚本管路由）
 
-支持 `-t -d <绝对目录> -f <绝对配置路径>` 预检，启动时去掉 `-t`。版本参数为 `--version`、`-v` 或 `version`。
+发行包基于 SOURCE_COMMIT 指定的源码构建，已集成 Root TUN，版本标识以 -root 结尾。
 
-在支持自定义更新源的 BoxProxy 中，只使用闲置的 `meow` 槽位；这是 Concord，不是 Meow。若已装 Meow，先导出其二进制和配置。关闭同槽其他更新源；两个版本只能二选一，不能同时生效。不要覆盖 `mihomo`。
+BoxProxy：只用空闲的 `meow` 槽，关闭同槽其他更新源，普通版和 Smart 二选一。选 GitHub Release 最新稳定版，正则 `^concord-smart-android-arm64[.]zip$`，包内路径 `concord`。先用 Redirect 验证启动，勿覆盖其他内核。Root TUN 仍需另行配置外部路由。
+嵌入模式仍由宿主提供 VPN 文件描述符。无需 BoxProxy，普通 Shell 或现有管理器都可以启动；不需要授予新 APK 权限。
 
-选 GitHub Release、最新稳定版、启用正则、包内路径 `concord`。首次关闭自动检查，确认能启动后再打开。按发布页核对压缩包 SHA-256；固定旧包的散列不能用于后续版本。
+预检 `./concord -t -d ./home -f ./profile.yaml`，启动去掉 `-t`。两个参数支持相对或绝对路径，顺序可交换。源文件由调用者维护，工作副本和缓存写到给定目录下的 `concord-state/`。仅用可信配置，在权限受控的目录运行。
 
-本版发布文件匹配规则：`^concord-smart-android-arm64[.]zip$`。
+仅创建网卡的配置示例（合并到自己的配置；不要重复添加 tun 段）：
 
-选 Redirect，关闭 TUN。此模式由外部管理器负责系统转发，独立程序没有 VPN 文件描述符，拒绝启用 TUN 的配置。Redirect 不能代表 UDP 已接管；不宣称 TUN、混合模式或全设备流量可用。
+```yaml
+tun:
+  enable: true
+  device: concord0
+  mtu: 1500
+  auto-route: false
+  auto-redirect: false
+  auto-detect-interface: false
+  dns-hijack: ["any:53"]
+```
 
-程序只在给定目录的 `concord-state` 子目录中维护工作副本和缓存。请调整依赖本地文件的相对路径；切换版本前停止服务，必要时备份此子目录。支持 SIGHUP 重读源配置、SIGTERM 停止。失败时停止试用并切回原核心和配置。
+- `-t` 只检查配置，不打开网卡，不证明有设备权限。启用 TUN 需要 Android 内核支持、可访问的 TUN 设备和网络管理权限；SELinux 仍可能拒绝。打开或配置失败应报错退出，不降级成直连。
+- `device` 省略时为 `concord0`，显式名称最多 15 个 ASCII 字符，只用字母、数字、点、短线、下划线，不可占用现有接口。MTU 默认 1500。沿用 Concord 原生 Rust 栈；来自其他内核的 `stack: lwip` 不会切换实现。IPv4 取 dns.fake-ip-range 的首地址 /30；顶层 ipv6 启用时同时使用内核内置的 IPv6 地址。
+- 只做外部路由模式，不修改全局防火墙、策略路由和系统 DNS。必须明确 `auto-route: false`；不要启用 auto-redirect 或 strict-route。启动前先规划核心自身流量排除与防回环；确认进程仍存活、接口和地址就绪后才由自己的启动器应用规则。仅看到网卡不等于流量已接管。
+- 先在测试环境对照 TCP、UDP、DNS 和 IPv6，再接管实际流量。SIGHUP 可以重读规则，在线改 TUN 参数、开关、地址或关联的 IPv6 设置会在提交前被拒绝；重建网卡前先撤销外部规则并停旧进程。SIGTERM 正常退出关闭非持久网卡；外部规则仍由创建者负责回收。
+- 不启用 TUN 时仍可使用原有 Redirect 模式。不要假定所有管理器的默认 TUN 模式都会接管路由，先核对最终传入的配置。若目标槽位已有 Meow 或 Mihomo，勿覆盖，改用独立目录。保留原程序及配置可回退。
+- 若设备已被其他 VPN 或管理器接管，不要让两个管理器同时改路由。Root 真机上的实际接管与退出后清理必须单独验证。
 
 Android 会过滤低于 1024 的监听端口，管理模式遇到此类配置、空文件或无效配置时会报错。请使用高端口，例如 DNS 1053。不附带 Tailscale 配套库。
 

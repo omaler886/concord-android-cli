@@ -3,6 +3,8 @@ use std::task::{Context, Poll, ready};
 
 #[cfg(any(target_os = "android", target_env = "ohos"))]
 mod android;
+#[cfg(target_os = "android")]
+mod android_root;
 #[cfg(target_os = "macos")]
 mod apple;
 #[cfg(any(windows, test))]

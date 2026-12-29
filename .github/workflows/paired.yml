@@ -1,4 +1,4 @@
-name: Concord Android paired release
+name: Concord Android four variants
 on:
   schedule:
     - cron: "23 */6 * * *"
@@ -20,6 +20,9 @@ jobs:
       cli: ${{ steps.plan.outputs.cli }}
       smart: ${{ steps.plan.outputs.smart }}
       core: ${{ steps.plan.outputs.core }}
+      bare: ${{ steps.variants.outputs.android-bare }}
+      sbare: ${{ steps.variants.outputs.smart-bare }}
+      managed_ready: ${{ steps.live.outputs.ready }}
       digest: ${{ steps.seal.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -42,6 +45,16 @@ jobs:
           core=$(git rev-parse refs/heads/main)
           printf "cli=%s\nsmart=%s\ncore=%s\n" "$cli" "$smart" "$core" >> "$GITHUB_OUTPUT"
           printf "Core %s · CLI %s · Smart %s\n" "$core" "$cli" "$smart" >> "$GITHUB_STEP_SUMMARY"
+      - name: Test standalone overlay policy
+        run: rustc --edition 2024 -D warnings --test controller/variants.rs -o "$RUNNER_TEMP/tests" && "$RUNNER_TEMP/tests"
+      - name: Test variant labelling and test selection
+        run: rustc --edition 2024 -D warnings --test controller/gate.rs -o "$RUNNER_TEMP/gate-tests" && "$RUNNER_TEMP/gate-tests"
+      - name: Compile Rust planner
+        run: rustc --edition 2024 -D warnings controller/variants.rs -o "$RUNNER_TEMP/variants"
+      - name: Merge and verify standalone variants
+        id: variants
+        working-directory: product
+        run: '"$RUNNER_TEMP/variants"'
       - name: Check both rolling channels and recovery copy
         id: live
         env:
@@ -53,14 +66,14 @@ jobs:
         id: seal
         working-directory: product
         env:
-          READY: ${{ steps.live.outputs.ready }}
+          READY: ${{ steps.live.outputs.ready == 'true' && steps.variants.outputs.merged == 'false' && github.event_name != 'workflow_dispatch' }}
         run: |
           if [[ $READY == true ]]; then
-            echo "Already published; skipping both builds." >> "$GITHUB_STEP_SUMMARY"
+            echo "Managed pair current; no standalone changes." >> "$GITHUB_STEP_SUMMARY"
             echo changed=false >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          git bundle create ../pair.bundle refs/heads/main refs/heads/android-cli refs/heads/smart
+          git bundle create ../pair.bundle refs/heads/main refs/heads/android-cli refs/heads/smart refs/heads/android-bare refs/heads/smart-bare
           echo "digest=$(sha256sum ../pair.bundle | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           echo changed=true >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -77,12 +90,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [android-cli, smart]
+        variant: [android-cli, smart, android-bare, smart-bare]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
       VARIANT: ${{ matrix.variant }}
-      EXPECTED: ${{ matrix.variant == 'smart' && needs.prepare.outputs.smart || needs.prepare.outputs.cli }}
+      EXPECTED: ${{ matrix.variant == 'smart-bare' && needs.prepare.outputs.sbare || matrix.variant == 'android-bare' && needs.prepare.outputs.bare || matrix.variant == 'smart' && needs.prepare.outputs.smart || needs.prepare.outputs.cli }}
+      FAMILY: ${{ startsWith(matrix.variant, 'smart') && 'smart' || 'android-cli' }}
       DIGEST: ${{ needs.prepare.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -98,6 +114,7 @@ jobs:
           cd product
           test "$(git rev-parse HEAD)" = "$EXPECTED"
           channel=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
           rustup toolchain install "$channel" --profile minimal --target aarch64-linux-android --no-self-update
       - name: Install pinned CA certificates
         working-directory: product
@@ -106,7 +123,12 @@ jobs:
           echo "a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505  assets/ca-certificates.crt" | sha256sum -c -
       - name: Check manager, startup, TUN and variant behavior
         working-directory: product
-        run: bash ../controller/check.sh "$VARIANT"
+        run: bash ../controller/check.sh "$FAMILY"
+      - name: Compile native regression gate
+        run: rustc --edition 2024 -D warnings controller/gate.rs -o "$RUNNER_TEMP/gate"
+      - name: Check Smart and standalone regressions
+        working-directory: product
+        run: '"$RUNNER_TEMP/gate" test'
       - uses: ./product/.github/actions/android-ndk
         with:
           target: aarch64-linux-android
@@ -116,6 +138,7 @@ jobs:
         working-directory: product
         run: |
           bash android-cli/build.sh
+          "$RUNNER_TEMP/gate" binary
           cd dist-android-cli
           sha256sum -c SHA256SUMS
           test "$(cat SOURCE_COMMIT)" = "$EXPECTED"
@@ -123,7 +146,7 @@ jobs:
         with:
           name: ${{ matrix.variant }}
           path: product/dist-android-cli/
-          retention-days: 3
+          retention-days: ${{ endsWith(matrix.variant, '-bare') && 90 || 3 }}
           if-no-files-found: error
           overwrite: true
   publish:
@@ -136,6 +159,8 @@ jobs:
       CLI: ${{ needs.prepare.outputs.cli }}
       SMART: ${{ needs.prepare.outputs.smart }}
       CORE: ${{ needs.prepare.outputs.core }}
+      BARE: ${{ needs.prepare.outputs.bare }}
+      SBARE: ${{ needs.prepare.outputs.sbare }}
       DIGEST: ${{ needs.prepare.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -163,13 +188,18 @@ jobs:
           test "$(gh api "repos/$GH_REPO/git/ref/heads/automation" --jq .object.sha)" = "$GITHUB_SHA"
           git init --bare -q --initial-branch=unused verified.git
           git -C verified.git -c fetch.fsckObjects=true fetch --no-tags ../source-pair/pair.bundle "refs/heads/*:refs/heads/*"
-          for branch in main android-cli smart; do
-            case "$branch" in main) sha=$CORE ;; android-cli) sha=$CLI ;; smart) sha=$SMART ;; esac
+          for branch in main android-cli smart android-bare smart-bare; do
+            case "$branch" in main) sha=$CORE ;; android-cli) sha=$CLI ;; smart) sha=$SMART ;; android-bare) sha=$BARE ;; smart-bare) sha=$SBARE ;; esac
             test "$(git -C verified.git rev-parse "refs/heads/$branch")" = "$sha"
           done
           gh auth setup-git
-          git -C verified.git push --atomic "https://github.com/$GH_REPO.git" refs/heads/main refs/heads/android-cli refs/heads/smart
-          python3 -I ../controller/release.py "$CLI" "$SMART"
+          git -C verified.git push --atomic "https://github.com/$GH_REPO.git" refs/heads/main refs/heads/android-cli refs/heads/smart refs/heads/android-bare refs/heads/smart-bare
+      - name: Publish only changed managed channels
+        if: needs.prepare.outputs.managed_ready != 'true'
+        working-directory: incoming
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I ../controller/release.py "$CLI" "$SMART"
   notify:
     needs: [prepare, build, publish]
     if: always() && github.event.repository.id == 1513306894 && github.ref == 'refs/heads/automation' && (failure() || cancelled())

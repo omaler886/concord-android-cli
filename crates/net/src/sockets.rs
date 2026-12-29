@@ -220,6 +220,12 @@ impl Sockets {
             bind_to_interface(socket, &name, index, dest.is_ipv6())?;
         }
         if let Some(mark) = self.mark_for(opts, dest) {
+            #[cfg(target_os = "android")]
+            let mark = if self.forced_mark.load(Ordering::Relaxed) != 0 {
+                socket.mark()? | mark | opts.routing_mark.unwrap_or_default()
+            } else {
+                mark
+            };
             set_routing_mark(socket, mark)?;
         }
         Ok(())

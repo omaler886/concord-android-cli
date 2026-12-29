@@ -25,6 +25,8 @@ pub use redirect::{
     AUTO_REDIRECT, AddressSets, Backend, Marks, REDIRECT_OFF, Redirect, RedirectOptions, Refusal,
     redirect_backend, remove_stale_redirect, settle,
 };
+#[cfg(target_os = "android")]
+pub use route::android::{android_routes_dirty, recover_android_routes};
 pub use runner::{
     DeviceSource, Finished, SelfExclusion, StackExit, StartError, StartStep, Starting, TunDeps,
     TunRunner,

@@ -143,8 +143,15 @@ pub async fn run(control: Arc<Control>, options: Options) -> ExitCode {
     };
     controller_stop.cancel();
     let _ = controller.await;
-    super::shut_down(&control).await;
-    code
+    let cleaned = super::shut_down(&control).await;
+    #[cfg(target_os = "android")]
+    if concord_engine::ops::android_routes_dirty() || !cleaned {
+        eprintln!(
+            "[ERROR] check Android network rules; after exit use --recover-android-routes if needed"
+        );
+        return ExitCode::FAILURE;
+    }
+    if cleaned { code } else { ExitCode::FAILURE }
 }
 
 async fn tun_failure(control: &Control) -> String {

@@ -254,6 +254,7 @@ impl Engine {
             platform: self.env.platform.clone(),
             sockets: self.env.sockets.clone(),
             tunnel: self.env.tunnel.clone(),
+            // Android netd selects the live network on each marked dial; do not pin a stale NIC.
             auto_detect: !self.android_cli() && applied.tun.auto_detect_interface,
         });
         #[cfg(target_os = "android")]

@@ -12,6 +12,9 @@ pub use concord_config::{ProfileBase, ProfileOutbound};
 use concord_platform::{CallerScope, HomeDir};
 use serde_json::Value;
 
+#[cfg(target_os = "android")]
+pub use concord_tun::{android_routes_dirty, recover_android_routes};
+
 use crate::apply;
 use crate::error::Failure;
 use crate::views::{ValidationIssue, WarningView};
@@ -170,6 +173,7 @@ pub async fn check_android_service(path: String) -> Result<Vec<WarningView>, Fai
         }
         crate::tun::check_android_tun(&profile.tun, profile.general.ipv6)?;
         let warnings = crate::views::warning_views(&profile);
+        crate::tun::check_android_filters(&profile.tun, &warnings)?;
         if let Some(warning) = warnings.iter().find(|w| w.code() == "privileged_port") {
             return Err(Failure::core(format!(
                 "{}: {}",

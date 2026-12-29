@@ -52,7 +52,7 @@ pub struct StartError {
 
 pub enum DeviceSource {
     Create,
-    /// The Android CLI creates only the interface. Its launcher owns all routing.
+    /// Only this source may install the Android standalone routing policy.
     #[cfg(target_os = "android")]
     AndroidRoot,
     /// The descriptor of an interface the host's VPN service created.
@@ -76,6 +76,8 @@ pub trait SelfExclusion: Send + Sync {
     /// The device is open and no route leads to it yet. `output_mark` is the firewall mark the
     /// generation tells the owner's sockets apart by, if it uses one.
     fn exclude(&self, device: &str, output_mark: Option<u32>);
+
+    fn uplink_changed(&self) {}
 
     /// The routes pointed the system resolver at `servers`, or no longer point it anywhere.
     fn dns_published(&self, _servers: &[IpAddr]) {}
@@ -230,6 +232,8 @@ async fn open(
     tasks: &Tasks,
 ) -> Result<(TunDevice, Keeper, Platform), StartError> {
     let os = routes_on(&source);
+    #[cfg(target_os = "android")]
+    let standalone = matches!(source, DeviceSource::AndroidRoot) && options.auto_route;
     let device = match source {
         DeviceSource::Create => create_device(options).await,
         #[cfg(target_os = "android")]
@@ -245,6 +249,22 @@ async fn open(
         name: device.name().to_owned(),
         index: device.index().unwrap_or(0),
     };
+    #[cfg(target_os = "android")]
+    if standalone {
+        let (backend, plan) = route::android::prepare(options, iface.index, tasks)
+            .await
+            .map_err(|err| failed(StartStep::Routes, &err))?;
+        return Ok((
+            device,
+            keeper,
+            Platform {
+                device_name: iface.name,
+                device_index: iface.index,
+                backend,
+                plan,
+            },
+        ));
+    }
     let plan = route::plan(os, options, &iface).map_err(|err| failed(StartStep::Routes, &err))?;
     let backend = platform_backend(tasks).map_err(|err| failed(StartStep::Routes, &err))?;
     let platform = Platform {
@@ -293,6 +313,22 @@ struct Generation {
 }
 
 impl Generation {
+    async fn install_routes(
+        &mut self,
+        backend: BoxedBackend,
+        plan: Plan,
+    ) -> Result<Vec<String>, StartError> {
+        let session = self.session.insert(RouteSession::new(backend, plan));
+        match session.install(self.exclusion.as_deref()).await {
+            Ok(notes) => Ok(notes),
+            Err(err) => {
+                let _ = self.close().await;
+                let err = io::Error::new(err.source.kind(), err.to_string());
+                Err(failed(StartStep::Routes, &err))
+            }
+        }
+    }
+
     /// sing-box's order (`lifecycle.go:128-142`). On Linux and macOS the device closes last; a
     /// Windows adapter goes with the stack. Returns how the stack ended.
     async fn close(&mut self) -> io::Result<()> {
@@ -359,6 +395,23 @@ async fn run(handoff: Handoff, starting: impl Future<Output = Result<Live, Start
     drop(undone);
 }
 
+impl Platform {
+    #[cfg(target_os = "android")]
+    fn android_mark(
+        &self,
+        tasks: &Tasks,
+        stop: CancellationToken,
+        owner: Option<&Arc<dyn SelfExclusion>>,
+    ) -> io::Result<Option<u32>> {
+        if self.plan.steps.is_empty() {
+            return Ok(None);
+        }
+        let owner = owner.ok_or_else(|| io::Error::other("missing Android socket exclusion"))?;
+        route::android::watch(tasks, stop, Arc::downgrade(owner), self.device_index)?;
+        Ok(Some(route::android::MARK))
+    }
+}
+
 async fn bring_up<D: Device>(
     options: TunOptions,
     device: D,
@@ -418,6 +471,17 @@ async fn bring_up<D: Device>(
         return Err(failed(StartStep::Device, &failure));
     }
 
+    #[cfg(target_os = "android")]
+    let output_mark =
+        match platform.android_mark(&tasks, generation.stop.clone(), exclusion.as_ref()) {
+            Ok(mark) => mark,
+            Err(err) => {
+                let _ = generation.close().await;
+                return Err(failed(StartStep::Routes, &err));
+            }
+        };
+    #[cfg(not(target_os = "android"))]
+    let output_mark = output_mark(&options);
     let Platform {
         device_name,
         #[cfg(linux_host)]
@@ -426,20 +490,11 @@ async fn bring_up<D: Device>(
         plan,
         ..
     } = platform;
-    let output_mark = output_mark(&options);
     if let Some(exclusion) = exclusion {
         exclusion.exclude(&device_name, output_mark);
         generation.exclusion = Some(exclusion);
     }
-    let session = generation.session.insert(RouteSession::new(backend, plan));
-    let notes = match session.install(generation.exclusion.as_deref()).await {
-        Ok(notes) => notes,
-        Err(err) => {
-            let _ = generation.close().await;
-            let err = io::Error::new(err.source.kind(), err.to_string());
-            return Err(failed(StartStep::Routes, &err));
-        }
-    };
+    let notes = generation.install_routes(backend, plan).await?;
 
     #[cfg(linux_host)]
     if let Some(redirect_options) = &options.auto_redirect {
@@ -498,6 +553,7 @@ async fn start_redirect(
     Ok(())
 }
 
+#[cfg(not(target_os = "android"))]
 fn output_mark(options: &TunOptions) -> Option<u32> {
     Some(options.auto_redirect.as_ref()?.marks()?.output())
 }

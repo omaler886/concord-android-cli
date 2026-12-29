@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "android", all(test, linux_host)))]
+pub(crate) mod android;
 #[cfg_attr(
     not(windows),
     allow(
@@ -424,7 +426,7 @@ impl<B: RouteBackend> RouteSession<B> {
             let undone = self.held.contains(&index)
                 && match step {
                     Step::Route(_) => self.plan.route_undo == RouteUndo::Installed,
-                    Step::Rule(_) => false,
+                    Step::Rule(_) => self.plan.rule_clearing == RuleClearing::None,
                     _ => true,
                 };
             if undone {

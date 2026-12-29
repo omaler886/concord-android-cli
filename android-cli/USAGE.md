@@ -16,36 +16,43 @@ export TMPDIR="$PWD"
 
 示例仅提供 127.0.0.1:29871 上的 HTTP / SOCKS5 直连代理，无远程节点，无认证，不接管系统流量。仅用于可信测试设备。请避免占用已有端口。前台 Ctrl+C 停止。工作目录须独立，内核会维护其中的配置副本。
 
-## 通用 Android Root CLI（外部脚本管路由）
+## Android ARM64：独立 Root 模式与外管模式
 
-发行包基于 SOURCE_COMMIT 指定的源码构建，已集成 Root TUN，版本标识以 -root 结尾。
+版本标识含 `-bare-root`。SOURCE_COMMIT 是包含独立路由实现的完整源码提交。仅在可恢复、已授权的 Root 测试设备上使用。先关闭其他 VPN、BoxProxy 和流量接管服务，保留 USB 连接，不要依赖网络远程操作。不要覆盖其他核心。
 
-BoxProxy：只用空闲的 `meow` 槽，关闭同槽其他更新源，普通版和 Smart 二选一。选 GitHub Release 最新稳定版，正则 `^concord-smart-android-arm64[.]zip$`，包内路径 `concord`。先用 Redirect 验证启动，勿覆盖其他内核。Root TUN 仍需另行配置外部路由。
-嵌入模式仍由宿主提供 VPN 文件描述符。无需 BoxProxy，普通 Shell 或现有管理器都可以启动；不需要授予新 APK 权限。
+在全新、非共享、仅自己可访问的可执行目录中放置 `concord` 和自己的 `profile.yaml`，并以 Root 执行：
 
-预检 `./concord -t -d ./home -f ./profile.yaml`，启动去掉 `-t`。两个参数支持相对或绝对路径，顺序可交换。源文件由调用者维护，工作副本和缓存写到给定目录下的 `concord-state/`。仅用可信配置，在权限受控的目录运行。
+```sh
+chmod 700 ./concord
+export TMPDIR="$PWD"
+./concord -t -d ./state -f ./profile.yaml
+./concord -d ./state -f ./profile.yaml
+```
 
-仅创建网卡的配置示例（合并到自己的配置；不要重复添加 tun 段）：
+将下列字段合并到自己的配置；不要重复定义 tun。example.yaml 仅为本地直连演示，不是代理节点配置。
 
 ```yaml
+ipv6: true
 tun:
   enable: true
   device: concord0
   mtu: 1500
-  auto-route: false
+  auto-route: true
+  auto-detect-interface: true
   auto-redirect: false
-  auto-detect-interface: false
-  dns-hijack: ["any:53"]
+  strict-route: true
+  disable-icmp-forwarding: true
+  dns-hijack: ["any:53", "tcp://any:53"]
 ```
 
-- `-t` 只检查配置，不打开网卡，不证明有设备权限。启用 TUN 需要 Android 内核支持、可访问的 TUN 设备和网络管理权限；SELinux 仍可能拒绝。打开或配置失败应报错退出，不降级成直连。
-- `device` 省略时为 `concord0`，显式名称最多 15 个 ASCII 字符，只用字母、数字、点、短线、下划线，不可占用现有接口。MTU 默认 1500。沿用 Concord 原生 Rust 栈；来自其他内核的 `stack: lwip` 不会切换实现。IPv4 取 dns.fake-ip-range 的首地址 /30；顶层 ipv6 启用时同时使用内核内置的 IPv6 地址。
-- 只做外部路由模式，不修改全局防火墙、策略路由和系统 DNS。必须明确 `auto-route: false`；不要启用 auto-redirect 或 strict-route。启动前先规划核心自身流量排除与防回环；确认进程仍存活、接口和地址就绪后才由自己的启动器应用规则。仅看到网卡不等于流量已接管。
-- 先在测试环境对照 TCP、UDP、DNS 和 IPv6，再接管实际流量。SIGHUP 可以重读规则，在线改 TUN 参数、开关、地址或关联的 IPv6 设置会在提交前被拒绝；重建网卡前先撤销外部规则并停旧进程。SIGTERM 正常退出关闭非持久网卡；外部规则仍由创建者负责回收。
-- 不启用 TUN 时仍可使用原有 Redirect 模式。不要假定所有管理器的默认 TUN 模式都会接管路由，先核对最终传入的配置。若目标槽位已有 Meow 或 Mihomo，勿覆盖，改用独立目录。保留原程序及配置可回退。
-- 若设备已被其他 VPN 或管理器接管，不要让两个管理器同时改路由。Root 真机上的实际接管与退出后清理必须单独验证。
-
-Android 会过滤低于 1024 的监听端口，管理模式遇到此类配置、空文件或无效配置时会报错。请使用高端口，例如 DNS 1053。不附带 Tailscale 配套库。
+- `auto-route` 和 `strict-route` 同时为 true 时启用裸核心；请显式写出（解析器默认 auto-route 为 true）。auto-detect-interface 需开启：每个新出站由 Android netd 选择当前网络，不绑定固定物理网卡；监听地址与默认路由事件，重置上游会话。auto-redirect 不支持。
+- 仅负责本机，不代理热点转发。不支持局部路由、UID、端口或接口过滤。保留 local 表；以 Netlink 下发独立表 20226 和本机优先级 8990、8991，后者是不可达兜底。核心出站保留 0x01000000 位绕过该表；不要与其他打标程序共用。顶层 ipv6 为 false 时普通本机 IPv6 出站也会被拦截，避免漏走。此机制不替代系统防火墙，不能保证所有厂商 ROM、其他规则或强制绑定网络的应用不泄漏。
+- 外部管理器模式：把 auto-route、strict-route、auto-redirect、auto-detect-interface 都设为 false；只创建 TUN，外部管理器负责路由和回收。嵌入式 VPN 描述符路径保持不变。不要叠加接管脚本。
+- 仅预检不打开设备。实际启动还需要 /dev/tun、网络管理权限、SO_MARK、Netlink 路由及通知权限；SELinux 可拒绝。使用可用远程节点及相应 DNS 配置，端口 ≥1024。53 劫持不等同于处理私人 DNS 或所有加密 DNS。
+- 正常停止用前台 Ctrl+C 或向本次进程发 SIGTERM；不要强杀。重载不允许改变 TUN、MTU、IPv6 或网段，需先停止再重启。
+- 强杀、掉电或系统拒绝回收时不能保证清理。预先在设备上记录 `ip -4 rule`、`ip -6 rule`、`ip -4 route show table 20226`、`ip -6 route show table 20226`；停机后比对。若遗留不可达规则，可能断网；不要清空系统规则，优先通过 USB 检查并重启测试机恢复。
+- 异常退出且已确认核心停止后，可在相同权限下执行 `./concord --recover-android-routes`。它先获取独占锁，拒绝非空表或冲突，只移除完整匹配本模式（含协议号 202）的遗留策略规则。旧内核若不保留协议号或遇到其他冲突，会拒绝删除；请重启恢复。不是常驻看门狗。
+- 需要验证冷启动、DNS/IPv4/IPv6、断网、切网和退出清理后再考虑日常使用。
 
 ## 启用 Smart
 

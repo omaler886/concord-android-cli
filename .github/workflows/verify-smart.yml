@@ -1,0 +1,24 @@
+name: Verify Smart Rust
+on:
+  push:
+    branches: [verify-smart-rust]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy --no-self-update
+      - run: cargo fmt --check -p concord-group
+      - run: curl -fsSL --retry 3 -o assets/ca-certificates.crt https://curl.se/ca/cacert-2026-09-25.pem
+      - run: echo "a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505  assets/ca-certificates.crt" | sha256sum -c -
+      - run: cargo test --locked -p concord-group --lib
+      - run: cargo clippy --locked -p concord-group --lib --tests --no-deps -- -D warnings

@@ -31,15 +31,63 @@ const DEFAULT_MTU: u32 = 9000;
 const DEFAULT_INET4: &str = "198.18.0.1/30";
 const DEFAULT_INET6: &str = "fdfe:dcba:9876::1/126";
 
-/// This mode never changes system routes, firewall rules or the system resolver.
+pub(crate) fn check_android_filters(
+    tun: &TunConfig,
+    warnings: &[crate::views::WarningView],
+) -> Result<(), Failure> {
+    if tun.enable
+        && tun.auto_route
+        && let Some(warning) = warnings.iter().find(|warning| {
+            let path = warning.path();
+            path.starts_with("tun.include-")
+                || path.starts_with("tun.exclude-")
+                || path.starts_with("tun.route-")
+        })
+    {
+        return Err(Failure::core(format!(
+            "Android standalone cannot apply filter {}",
+            warning.path()
+        )));
+    }
+    Ok(())
+}
+
+/// Android Root owns either the interface alone, or the interface and a private policy table.
 pub(crate) fn check_android_tun(tun: &TunConfig, ipv6: bool) -> Result<(), Failure> {
     if !tun.enable {
         return Ok(());
     }
-    if tun.auto_route || tun.auto_redirect || tun.strict_route {
+    if tun.auto_redirect {
+        return Err(Failure::core("Android TUN does not support auto-redirect"));
+    }
+    if tun.strict_route != tun.auto_route {
         return Err(Failure::core(
-            "Android CLI TUN requires external routing: set tun.auto-route, auto-redirect and strict-route to false",
+            "Android CLI: set both auto-route and strict-route to true for standalone routing or both false for external routing",
         ));
+    }
+    if tun.auto_route {
+        if !tun.auto_detect_interface {
+            return Err(Failure::core(
+                "Android standalone TUN requires auto-detect-interface: true",
+            ));
+        }
+        if !tun.route_address.is_empty()
+            || !tun.route_exclude_address.is_empty()
+            || !tun.include_interface.is_empty()
+            || !tun.exclude_interface.is_empty()
+            || !tun.include_mac_address.is_empty()
+            || !tun.exclude_mac_address.is_empty()
+            || !tun.include_uid.is_empty()
+            || !tun.exclude_uid.is_empty()
+            || !tun.exclude_src_port.is_empty()
+            || !tun.exclude_dst_port.is_empty()
+            || !tun.route_address_set.is_empty()
+            || !tun.route_exclude_address_set.is_empty()
+        {
+            return Err(Failure::core(
+                "Android standalone TUN only supports full-device routing without route, UID, interface or port filters",
+            ));
+        }
     }
     let name = tun.device.as_str();
     if name.len() > 15
@@ -81,6 +129,15 @@ impl SelfExclusion for KeepOffDevice {
         if (self.auto_detect || output_mark.is_some())
             && let Some(runtime) = self.tunnel.runtime()
         {
+            runtime.outbounds.reset_sessions();
+            runtime.outbounds.link_changed();
+            runtime.dns.reset_connections();
+        }
+    }
+
+    fn uplink_changed(&self) {
+        self.platform.network_changed();
+        if let Some(runtime) = self.tunnel.runtime() {
             runtime.outbounds.reset_sessions();
             runtime.outbounds.link_changed();
             runtime.dns.reset_connections();

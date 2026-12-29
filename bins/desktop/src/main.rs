@@ -63,6 +63,24 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+    #[cfg(target_os = "android")]
+    if first == "--recover-android-routes" {
+        if args.peek().is_some() || concord_platform::is_setuid_elevated() {
+            return ExitCode::FAILURE;
+        }
+        return block_on(|| async {
+            match concord_engine::ops::recover_android_routes().await {
+                Ok(count) => {
+                    eprintln!("[INFO] recovered {count} standalone rules");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("[ERROR] recovery refused: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        });
+    }
     if first == "-d" || first == "-f" {
         return managed::dispatch(false, std::iter::once(first).chain(args));
     }
@@ -150,13 +168,15 @@ fn control(errors_to_stderr: bool, profile_controller: bool) -> Arc<Control> {
     )
 }
 
-async fn shut_down(control: &Control) {
+async fn shut_down(control: &Control) -> bool {
     if tokio::time::timeout(EXIT_CLEANUP_TIMEOUT, control.shutdown())
         .await
         .is_err()
     {
         eprintln!("[ERROR] core cleanup did not finish before exit");
+        return false;
     }
+    true
 }
 
 async fn embedded(address: String, token: Token) -> ExitCode {

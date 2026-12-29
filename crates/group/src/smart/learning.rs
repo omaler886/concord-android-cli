@@ -1312,7 +1312,10 @@ proxy-groups:
         };
         r.observe("a", sample.clone(), true);
         assert_eq!(r.leaf(host), "a");
-        r.observe("a", sample, false);
+        // A request was sent but the origin returned no data.
+        let mut request = sample;
+        request.upload = 1. / 1024.;
+        r.observe("a", request, false);
         for _ in 0..3 {
             let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
                 .await

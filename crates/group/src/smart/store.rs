@@ -60,6 +60,7 @@ impl PinKey {
 type PinNames = Arc<[Arc<str>]>;
 pub(super) struct Pin {
     names: PinNames,
+    fallback: Option<Arc<str>>,
     written: u64,
     touched: u64,
     refreshing: bool,
@@ -315,17 +316,25 @@ impl Records {
     }
     // A late failure or probe must not evict a different member's new win.
     pub fn unpin_member(&mut self, key: &PinKey, node: &str) {
-        if self
-            .winners
-            .get(key)
-            .is_some_and(|p| p.names.first().is_some_and(|n| &**n == node))
-        {
+        let Some(p) = self.winners.get_mut(key) else {
+            return;
+        };
+        if p.fallback.as_deref() == Some(node) {
+            p.fallback = None;
+        }
+        if p.names.first().is_some_and(|n| &**n == node) {
             self.winners.remove(key);
         }
     }
     pub fn unpin_target(&mut self, target: &str, udp: bool, node: &str) {
         self.winners.retain(|k, p| {
-            k.udp != udp || k.target != target || !p.names.first().is_some_and(|n| &**n == node)
+            if k.udp != udp || k.target != target {
+                return true;
+            }
+            if p.fallback.as_deref() == Some(node) {
+                p.fallback = None;
+            }
+            !p.names.first().is_some_and(|n| &**n == node)
         });
     }
     // Only corroborated exit restrictions span both networks (mihomo ExitWatcher).
@@ -458,6 +467,14 @@ impl Records {
             if p.names.first() == Some(node) {
                 p.sequence = sequence;
                 p.touched = self.tick;
+                p.fallback = None;
+                if p.names.len() > 1 {
+                    p.names = Arc::from([node.clone()]);
+                }
+                if p.refreshing {
+                    p.refreshing = false;
+                    p.written = now;
+                }
                 return;
             }
         }
@@ -465,6 +482,7 @@ impl Records {
             key,
             Pin {
                 names: Arc::from([node.clone()]),
+                fallback: None,
                 written: now,
                 touched: self.tick,
                 refreshing: false,
@@ -482,11 +500,18 @@ impl Records {
     // Mirrors PinCache.NoReply. The next request to this UDP endpoint tries
     // another member first. Never penalize the node or undo a newer reply.
     pub fn no_reply(&mut self, key: PinKey, node: &Arc<str>, now: u64, sequence: u64) {
-        if self.newer_silence(&key, now, sequence) {
+        if !key.udp || self.newer_silence(&key, now, sequence) {
             return;
         }
-        if let Some(p) = self.winners.get(&key) {
+        if let Some(p) = self.winners.get_mut(&key) {
             if p.sequence > sequence || p.names.first() != Some(node) {
+                return;
+            }
+            if let Some(previous) = p.fallback.take() {
+                p.names = Arc::from([previous]);
+                p.written = now;
+                p.sequence = sequence;
+                p.refreshing = false;
                 return;
             }
             self.winners.remove(&key);
@@ -539,7 +564,13 @@ impl Records {
         rows.retain(|(n, w)| *w > 0. && member(n));
         if !rows.is_empty() {
             rows.sort_unstable_by(|(a, x), (b, y)| y.total_cmp(x).then_with(|| a.cmp(b)));
+            if key.udp && p.fallback.is_none() {
+                p.fallback = p.names.first().filter(|n| member(n)).cloned();
+            }
             p.names = rows.into_iter().map(|(n, _)| n.clone()).collect();
+            if p.fallback.as_ref() == p.names.first() {
+                p.fallback = None;
+            }
             p.written = now;
         }
     }
@@ -999,6 +1030,36 @@ mod tests {
             assert!(r.status("site", "site", "a", false, now));
             assert!(r.stability["a"].1 > now);
         }
+    }
+    #[test]
+    fn silent_refresh_candidate_restores_only_a_valid_udp_winner() {
+        let key = PinKey::test("site", true);
+        let old: Arc<str> = "old".into();
+        let new: Arc<str> = "new".into();
+        let refreshed = || {
+            let mut r = Records::default();
+            r.pin_open(key.clone(), &old, 100, 5);
+            r.prefetch
+                .insert("u/site".into(), HashMap::from([(new.clone(), 1.)]));
+            r.request_refresh(&key, || true);
+            r.refresh(key.clone(), 700, |_| true);
+            assert_eq!(r.lookup(&key, 701).0.unwrap().first(), Some(&new));
+            r
+        };
+        let mut r = refreshed();
+        r.no_reply(key.clone(), &new, 702, 6);
+        r.pin_open(key.clone(), &new, 703, 5);
+        assert_eq!(r.lookup(&key, 704).0.unwrap().first(), Some(&old));
+        let mut r = refreshed();
+        r.unpin_target("site", true, &old);
+        r.no_reply(key.clone(), &new, 702, 6);
+        assert!(r.lookup(&key, 703).0.is_none());
+        let mut r = refreshed();
+        r.pin_open(key.clone(), &new, 702, 7);
+        r.no_reply(key.clone(), &new, 703, 6);
+        assert_eq!(r.lookup(&key, 704).0.unwrap().first(), Some(&new));
+        r.no_reply(key.clone(), &new, 705, 8);
+        assert!(r.lookup(&key, 706).0.is_none());
     }
     #[test]
     fn stale_refresh_keeps_new_winner_and_separates_networks() {

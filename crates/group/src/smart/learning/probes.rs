@@ -74,6 +74,10 @@ impl Worker {
         let exits::Answer::Verdict(v) = answer else {
             return self.apply(epoch, (sub, kind, answer));
         };
+        let v = kind.filter_verdict(v);
+        if matches!(kind, exits::Kind::AfterData) && v.action == Action::Ignore {
+            return;
+        }
         for (sub, kind, v) in self.compare(epoch, sub, kind, v) {
             self.apply(epoch, (sub, kind, exits::Answer::Verdict(v)));
         }

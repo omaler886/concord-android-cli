@@ -406,15 +406,14 @@ impl Observation<'_> {
             && !manual
             && !host_blocked
             && !excluded
-            && !s.inner
-            && (s.eligible() || suspected)
+            && status_eligible(s, suspected)
         {
             code = 0;
             if !records.throttle.held(&s.raw_host, at) {
                 // The verdict decides once it has been compared, see `compare`.
                 if records.throttle.allow(&s.host, node, at)
                     && let Some(jobs) = probes.as_mut()
-                    && jobs.launch(sub, exits::Kind::Status)
+                    && jobs.launch(sub, exits::Kind::status(s.download > 0.))
                     && let Some(end) = record.and_then(|r| r.end())
                 {
                     records.throttle.require_since(&s.raw_host, end.at);
@@ -447,5 +446,42 @@ impl Observation<'_> {
         }
 
         (blocked, code)
+    }
+}
+
+fn status_eligible(s: &Sample, suspected: bool) -> bool {
+    (s.upload > 0. || s.download > 0.)
+        && (s.eligible()
+            || suspected && !s.udp && !s.inner && !s.raw_host.is_empty() && s.port == 443)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Sample, status_eligible};
+
+    #[test]
+    fn suspicion_only_relaxes_the_download_limit() {
+        let mut s = Sample {
+            raw_host: "site.test".into(),
+            port: 443,
+            ..Default::default()
+        };
+        assert!(!status_eligible(&s, true));
+        s.upload = 1.;
+        assert!(status_eligible(&s, false));
+        s.download = 1.;
+        assert!(!status_eligible(&s, false));
+        assert!(status_eligible(&s, true));
+        s.port = 80;
+        assert!(!status_eligible(&s, true));
+        s.port = 443;
+        s.udp = true;
+        assert!(!status_eligible(&s, true));
+        s.udp = false;
+        s.inner = true;
+        assert!(!status_eligible(&s, true));
+        s.inner = false;
+        s.raw_host.clear();
+        assert!(!status_eligible(&s, true));
     }
 }

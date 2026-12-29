@@ -76,14 +76,20 @@ impl Tree {
         }
         let mut splits = Vec::with_capacity(n);
         let mut categories = Vec::new();
+        let mut has_parent = vec![false; n];
         for i in 0..n {
-            // LightGBM assigns later node numbers to children; reject cycles at load time.
+            // Forward edges alone exclude cycles but still allow shared subtrees.
             for child in [left[i], right[i]] {
                 if child < 0 {
                     leaves.get((!child) as usize)?;
-                } else if child as usize <= i || child as usize >= n {
+                } else if child as usize <= i
+                    || std::mem::replace(has_parent.get_mut(child as usize)?, true)
+                {
                     return None;
                 }
+            }
+            if i != 0 && !has_parent[i] {
+                return None;
             }
             if kind[i] > 15
                 || kind[i] & 12 == 12
@@ -316,6 +322,12 @@ mod tests {
         for bad in [
             "html".to_string(),
             TREE.replace("-1 -2", "0 -2"),
+            TREE.replace("left_child=-1 -2", "left_child=1 -2"),
+            TREE.replace("right_child=1 -3", "right_child=-1 -3"),
+            TREE.replace("right_child=1 -3", "right_child=2 -3"),
+            TREE.replace("right_child=1 -3", "right_child=1 -4"),
+            TREE.replace("right_child=1 -3", "right_child=1"),
+            TREE.replace("[/transforms]", ""),
             TREE.replace("std_scale=2", "std_scale=0"),
             TREE.replace("success failure", &format!("{FEATURES} unsupported")),
             TREE.replace("transform=true", "transform=invalid"),

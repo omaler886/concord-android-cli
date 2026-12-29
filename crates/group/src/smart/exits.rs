@@ -90,12 +90,27 @@ pub enum Kind {
     Node,
     Trace,
     Status,
+    AfterData,
     /// A status asked through a member only to compare another one's refusal with.
     Control,
 }
 impl Kind {
+    pub fn status(received_data: bool) -> Self {
+        if received_data {
+            Self::AfterData
+        } else {
+            Self::Status
+        }
+    }
+    pub fn filter_verdict(self, v: response::Verdict) -> response::Verdict {
+        if matches!(self, Self::AfterData) {
+            v.after_data()
+        } else {
+            v
+        }
+    }
     pub fn is_status(self) -> bool {
-        matches!(self, Kind::Status | Kind::Control)
+        matches!(self, Self::Status | Self::AfterData | Self::Control)
     }
 }
 pub enum Answer {

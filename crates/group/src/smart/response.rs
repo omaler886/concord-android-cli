@@ -24,6 +24,18 @@ pub struct Verdict {
     pub comparison: bool,
 }
 impl Verdict {
+    pub(super) fn after_data(self) -> Self {
+        if self.unproven
+            || matches!(
+                self.reason,
+                "forbidden" | "origin error" | "edge error" | "probe timed out" | "overloaded"
+            )
+        {
+            ignore(self.reason)
+        } else {
+            self
+        }
+    }
     pub fn regional(&self) -> bool {
         matches!(
             self.reason,
@@ -601,6 +613,43 @@ mod trial_tests {
             }
         }
         (fault, asked)
+    }
+
+    #[test]
+    fn data_bearing_flows_keep_only_explicit_restrictions_and_recovery() {
+        use crate::smart::exits::Kind;
+
+        let kind = Kind::status(true);
+        assert!(kind.is_status());
+        for v in [
+            status(403),
+            status(500),
+            record(300, "edge error"),
+            record(600, "overloaded"),
+            failed(FetchErrorKind::Timeout),
+            failed(FetchErrorKind::Connection),
+        ] {
+            let filtered = kind.filter_verdict(v);
+            assert_eq!(filtered.action, Action::Ignore);
+            assert!(!filtered.unproven);
+            assert!(filtered.ttl.is_zero());
+            for ordinary in [Kind::status(false), Kind::Control] {
+                let original = ordinary.filter_verdict(v);
+                assert_eq!(original.action, v.action);
+                assert_eq!(original.unproven, v.unproven);
+            }
+        }
+        for v in [
+            status(200),
+            status(429),
+            status(451),
+            record(1800, "region unavailable"),
+        ] {
+            let filtered = kind.filter_verdict(v);
+            assert_eq!(filtered.action, v.action);
+            assert_eq!(filtered.control, v.control);
+            assert_eq!(filtered.ttl, v.ttl);
+        }
     }
 
     #[test]

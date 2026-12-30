@@ -169,8 +169,16 @@ def sync(tmp):
     git("fetch", "--no-tags", "--no-recurse-submodules", CONCORD + ".git", "refs/heads/main")
     main = oid("rev-parse", "FETCH_HEAD^{commit}")
     ancestor(previous, main)
-    require(not git("diff", "--no-renames", "--name-only", previous, main, "--", *PROTECTED),
-            "review protected workflow, Git or CLI changes in Concord")
+    protected = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--raw",
+                    "-z", "--no-abbrev", previous, main, "--", *PROTECTED)
+    if protected:
+        reviewer = os.environ.get("CONCORD_UPSTREAM_REVIEWER")
+        require(reviewer, "review protected workflow, Git or CLI changes in Concord")
+        review = subprocess.run([reviewer, previous, main], input=protected, capture_output=True,
+                                timeout=30)
+        require(review.returncode == 0 and
+                review.stdout == f"approved {previous} {main}\n".encode(),
+                "review protected workflow, Git or CLI changes in Concord: unapproved exact delta")
     source = tmp / "flclash.git"
     git("clone", "--bare", "--filter=blob:none", "--single-branch", "--no-tags",
         "--branch", "main", FLCLASH + ".git", str(source))

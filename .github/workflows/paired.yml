@@ -30,8 +30,14 @@ jobs:
           persist-credentials: false
       - name: Test controller offline
         run: python3 -B -m unittest discover -s controller -v
+      - name: Test exact protected upstream review and promotion hold
+        run: rustc --edition 2024 -D warnings --test controller/review.rs -o "$RUNNER_TEMP/review-tests" && "$RUNNER_TEMP/review-tests"
+      - name: Compile trusted protected upstream reviewer
+        run: rustc --edition 2024 -D warnings controller/review.rs -o "$RUNNER_TEMP/upstream-review"
       - name: Project upstream changes into candidate branches
         id: plan
+        env:
+          CONCORD_UPSTREAM_REVIEWER: ${{ runner.temp }}/upstream-review
         run: |
           set -euo pipefail
           git init -q product
@@ -144,12 +150,17 @@ jobs:
           test "$(cat SOURCE_COMMIT)" = "$EXPECTED"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ${{ matrix.variant }}
+          name: candidate-${{ matrix.variant }}
           path: product/dist-android-cli/
           retention-days: ${{ endsWith(matrix.variant, '-bare') && 90 || 3 }}
           if-no-files-found: error
           overwrite: true
+      - name: Mark candidate as not device accepted
+        run: |
+          echo "Candidate $VARIANT at $EXPECTED: NOT DEVICE ACCEPTED. Production refs and Releases remain held." >> "$GITHUB_STEP_SUMMARY"
   publish:
+    # Hold all production refs and Releases until the Android acceptance matrix is complete.
+    if: ${{ false }}
     needs: [prepare, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -172,11 +183,11 @@ jobs:
           path: incoming/source-pair
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: android-cli
+          name: candidate-android-cli
           path: incoming/android-cli
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: smart
+          name: candidate-smart
           path: incoming/smart
       - name: Promote only verified commits, then publish both channels
         working-directory: incoming
